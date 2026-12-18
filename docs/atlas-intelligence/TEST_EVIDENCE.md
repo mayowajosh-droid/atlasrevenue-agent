@@ -42,3 +42,22 @@ Observed on http://localhost:3000 on 2026-12-18:
 - Demand layers with real ingest data (needs DATABASE_URL).
 
 These are verified against production after deploy; results recorded in DEPLOYMENT_LOG.md.
+
+## Live production verification addendum (2026-12-18, 02:44 to 07:10 UTC)
+
+Full results in DEPLOYMENT_LOG.md. Key observations:
+
+- Cold search 12.3s with labelled cached signals + warming flag; warmed search 0.24s, all four layers ok (A/D/B/C), lifecycle 4 open / 94 awarded / 2 expired excluded.
+- Genuine-zero rule observed live (defect C): Greater Manchester, 2,199 property completions, 0 new-builds, demand metric shows value 0 status zero. 22 genuine-zero places ranked bottom. v1 would have substituted 2,199.
+- Live leads: accountant → cross-sector prospects (59,808 counted); roofing → competitors; roofing materials → trade-customer prospects.
+
+### Adversarial profile sweep: 23 distinct profiles, all framings correct
+
+Local API (10): photography, roofing, roofing materials, camera equipment, accountant, commercial cleaning, it support, perfume, electric cars, care homes. Mode override + car/care word boundary + car diffuser consumer-auto also checked.
+
+Live API (13): roofing, accountant, roofing materials, electric cars (demand mode, honest empty DVLA layer), nonsense term (explicit no-mapping label), solar panels, scaffolding hire, catering equipment, security guards, landscaping, web design, hgv haulage, office furniture, recruitment, coffee. Suppliers of equipment/materials → prospects; universal B2B (web design, recruitment) → cross-sector prospects; same-sector sellers → competitors. Pre-existing query-alias map normalises some terms (solar panels → solar PV, hgv haulage → courier services) before interpretation.
+
+### Responsive
+
+- v2 UI verified at 375x812 (single column, Leaflet live, no overflow from Atlas sections) and desktop while it fronted production.
+- A 768px check of the v2 UI became moot the same morning: PR #3 (atlas-evidence-workbench, merged 8f29942) replaced the Atlas frontend. It kept and extended the v2 engine, tests and /api/map/data contract; the 13 live profile checks above ran against the Atlas 3 deployment, confirming the engine behaves identically under the new UI.
