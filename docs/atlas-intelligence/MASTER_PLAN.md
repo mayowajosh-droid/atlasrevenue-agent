@@ -17,8 +17,8 @@ direction-aware commercial intelligence product. Execution branch:
 | Atlas frontend v2: modes, interpretation chip, grade badges, layer-true KPIs/ranks, race-safe fetches, source strip, insufficient state, mobile | TESTED (local, console-clean, 375px checked) |
 | Adversarial QA pass (profiles from directive §25/§26) | TESTED locally (10 framings correct; see TEST_EVIDENCE.md) |
 | Build + full test suite green | TESTED (tsc clean, 68/68) |
-| Production deploy + live verification | IN PROGRESS |
-| Founder report + scorecard | IN PROGRESS |
+| Production deploy + live verification | PRODUCTION VERIFIED (deploys 861aa34b + 6bcc88ae SUCCESS; live API + page checks in DEPLOYMENT_LOG.md) |
+| Founder report + scorecard | DONE (FINAL_ACCEPTANCE_REPORT.md) |
 
 ## Explicitly deferred (see REMAINING_DEPENDENCIES.md)
 
