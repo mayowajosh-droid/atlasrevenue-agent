@@ -11889,7 +11889,7 @@ function renderKpis(d,rk){
   var L=rk?layerByKey(d,rk):null;
   var ps=rk?sortedPlaces(d,rk).filter(function(p){return (mVal(p,rk)||0)>0;}):[];
   var total=ps.reduce(function(s,p){return s+(mVal(p,rk)||0);},0);
-  set('kpi-z',ps.length||'—');lbl('kpi-z-l','Areas with evidence');
+  set('kpi-z',ps.length||'—');lbl('kpi-z-l',L?'Areas with '+L.unit:'Areas with evidence');
   set('kpi-c',rk?dn(total):'—');lbl('kpi-c-l',L?L.unit:'Ranked signal');
   set('kpi-p',d.openCount!=null?String(d.openCount):'—');lbl('kpi-p-l','Open notices (live)');
   set('kpi-v',d.awardedValue?fv(d.awardedValue):'—');lbl('kpi-v-l','Awarded value (recent)');
