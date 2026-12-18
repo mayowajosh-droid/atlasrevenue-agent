@@ -33,6 +33,13 @@ import {
   type ParsedEdp
 } from "./lib/intel.js";
 import {
+  interpretQuery, detectDemandSource, isConsumerAutomotive,
+  pickMagnitude, freshness, splitNoticesByLifecycle, sumAwardedValue,
+  assembleAtlas, GRADE_LABELS, layerUnitShort,
+  type AtlasLayer, type AtlasMode, type LayerPoint, type SourceState,
+  type QueryInterpretation,
+} from "./atlas/engine.js";
+import {
   normaliseFromProcurementNotice,
   scoreAndBucketNotices,
   buildWinBrief,
@@ -3474,9 +3481,10 @@ function renderRegionHeatMap(data: ProcurementData, scan: ScanRecord): string {
     if (servedRegions.size === 0) servedRegions.add("London"); // default fallback
   }
 
-  // UK regional consumer market index — share of national consumer/economic demand.
-  // Based on GVA + population + household spend share. Used to weight the heat map
-  // when there is no contract data so it shows REAL demand intensity, not a flat grid.
+  // UK regional MARKET-SIZE index — a fixed, illustrative weighting derived from
+  // GVA + population + household spend shares. It describes how big each regional
+  // economy is, NOT measured demand for this company's product. Every surface that
+  // renders it must label it as an illustrative market-size index.
   const REGION_DEMAND_INDEX: Record<string, number> = {
     "London":        1.00, // highest consumer spend concentration
     "South East":    0.82,
@@ -3520,7 +3528,7 @@ function renderRegionHeatMap(data: ProcurementData, scan: ScanRecord): string {
       : (isServed ? demandBand : "—");
     const subLabel = hasContractData
       ? (r.total > 0 ? `${r.open > 0 ? `${r.open} open` : ""}${r.open > 0 && r.awarded > 0 ? " · " : ""}${r.awarded > 0 ? `${r.awarded} awarded` : ""}` : "")
-      : (isServed ? `demand index ${(demandIdx * 100).toFixed(0)}` : "out of scope");
+      : (isServed ? `market-size index ${(demandIdx * 100).toFixed(0)} (illustrative)` : "out of scope");
     const labelSize = hasContractData ? "18px" : "13px";
     return `<div style="background:${bg};${border}padding:10px 12px;min-height:64px;display:flex;flex-direction:column;justify-content:space-between;position:relative">
       ${isHome ? `<div style="position:absolute;top:5px;right:6px;font-family:var(--mono);font-size:8px;letter-spacing:.08em;color:#B4924E">HOME</div>` : ""}
@@ -3541,10 +3549,10 @@ function renderRegionHeatMap(data: ProcurementData, scan: ScanRecord): string {
     .sort((a, b) => (REGION_DEMAND_INDEX[b] ?? 0) - (REGION_DEMAND_INDEX[a] ?? 0))[0];
   const mapTitle = hasContractData
     ? `${totalNotices} notices across UK regions${topName ? ` — ${topName} leads` : ""}`
-    : `Consumer demand concentration${topDemand ? ` — ${topDemand} is your strongest market` : ""}`;
+    : `Regional market-size index (illustrative)${topDemand ? ` — ${topDemand} is the largest regional economy you serve` : ""}`;
   const mapNote = hasContractData
     ? "Derived from buyer name and notice geography in pulled records."
-    : "Heat reflects regional consumer-demand index (GVA, population and household spend share) across your service area. Darker = stronger market.";
+    : "No contract data matched, so heat shows a fixed market-SIZE index (GVA, population and household spend shares) across your service area. It indicates how big each regional economy is — it is not measured demand for your product.";
 
   return `<div style="background:var(--surface);border:1px solid var(--border-2);border-top:2px solid var(--brand);margin-top:16px;padding:28px 32px">
     <div style="display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:20px;gap:16px;flex-wrap:wrap">
@@ -10212,12 +10220,15 @@ app.get("/intelligence", asyncRoute(async (req, res) => {
 
 app.get("/api/map/data", asyncRoute(async (req, res) => {
   const q = String(req.query.q || "").trim();
-  if (!q) { res.json({ query: "", districts: [] }); return; }
+  if (!q) { res.json({ query: "", districts: [], places: [], layers: [], rankedBy: null, insufficient: false, message: null }); return; }
   const qLower = q.toLowerCase();
+  const interp = interpretQuery(q, String(req.query.mode || "buyers"));
+  const now = new Date();
 
   const districtNames = Object.keys(DISTRICT_CENTROIDS);
 
-  // Fuzzy-match a buyer/organisation name to a known UK district centroid
+  // Fuzzy-match a buyer/organisation name to a known UK district centroid.
+  // This is NAME INFERENCE, not verified geography — the layers that use it say so.
   function matchDistrict(text: string): string | null {
     const t = text.toLowerCase();
     for (const d of districtNames) {
@@ -10226,9 +10237,6 @@ app.get("/api/map/data", asyncRoute(async (req, res) => {
     return null;
   }
 
-  const merged = new Map<string, { contracts: number; planning: number; value: number }>();
-
-  // ── 1. Live query to Contracts Finder (proven REST API + synonym expansion) ──
   // Consumer-style search terms ("electric cars") rarely appear verbatim in
   // procurement titles, which use procurement language ("electric vehicles",
   // "ULEV", "EV charging"). Expand common terms so the map finds real demand.
@@ -10250,11 +10258,13 @@ app.get("/api/map/data", asyncRoute(async (req, res) => {
     .map(t => `%${t}%`);
   const likeOr = (col: string) => likeTerms.map((_, i) => `LOWER(${col}) LIKE $${i + 1}`).join(" OR ");
 
-  // ── 1. Live Contracts Finder — slow external call, so run it CONCURRENTLY with
-  // the DB queries below and await it at the end. Capped at 5s. ────────────────
+  // ── 1. Live Contracts Finder — concurrent with the DB work, capped at 5s.
+  // Source state is tracked explicitly: a failure is reported as a failure,
+  // never rendered as zero demand. ─────────────────────────────────────────────
+  const cfNotices: ProcurementNotice[] = [];
   const cfCtrl = new AbortController();
   const cfTimer = setTimeout(() => cfCtrl.abort(), 5000);
-  const cfPromise = (async () => {
+  const cfPromise: Promise<SourceState> = (async () => {
     try {
       const results = await Promise.allSettled(
         queryTerms.slice(0, 5).map(term =>
@@ -10262,201 +10272,348 @@ app.get("/api/map/data", asyncRoute(async (req, res) => {
         )
       );
       const seenNotice = new Set<string>();
+      let fulfilled = 0;
       for (const r of results) {
         if (r.status !== "fulfilled") continue;
+        fulfilled++;
         for (const notice of r.value.notices) {
-          if (notice.id && seenNotice.has(notice.id)) continue;
-          if (notice.id) seenNotice.add(notice.id);
-          const district = matchDistrict(notice.buyer) ?? matchDistrict(notice.region || "");
-          if (!district) continue;
-          const val = notice.awardedValue ?? notice.valueHigh ?? notice.valueLow ?? 0;
-          const e = merged.get(district) ?? { contracts: 0, planning: 0, value: 0 };
-          e.contracts++;
-          e.value += val || 0;
-          merged.set(district, e);
+          const key = notice.id || `${notice.title}|${notice.buyer}`;
+          if (seenNotice.has(key)) continue;
+          seenNotice.add(key);
+          cfNotices.push(notice);
         }
       }
-    } catch {} finally { clearTimeout(cfTimer); }
+      return fulfilled === 0 ? "failed" : "ok";
+    } catch {
+      return "failed";
+    } finally { clearTimeout(cfTimer); }
   })();
 
   // ── 2. Planning applications (DB) ────────────────────────────────────────────
+  let planningState: SourceState = pool ? "ok" : "failed";
+  const planningPoints: LayerPoint[] = [];
   if (pool) {
-    const planningR = await pool.query<{ district: string; count: string }>(
-      `SELECT local_authority AS district, COUNT(*) AS count
-       FROM planning_applications
-       WHERE ((${likeOr("description")}) OR (${likeOr("applicant_name")}))
-         AND local_authority IS NOT NULL
-       GROUP BY local_authority ORDER BY count DESC LIMIT 150`,
-      likeTerms
-    ).catch(() => ({ rows: [] as any[] }));
-    for (const r of planningR.rows as any[]) {
-      const raw = String(r.district || "").trim();
-      const district = matchDistrict(raw) ?? (DISTRICT_CENTROIDS[raw] ? raw : null);
-      if (!district) continue;
-      const e = merged.get(district) ?? { contracts: 0, planning: 0, value: 0 };
-      e.planning += parseInt(r.count || "0");
-      merged.set(district, e);
-    }
-
-    // ── 3. homepage_signals buyer names → district matching ───────────────────
-    const sigsR = await pool.query<{ buyer: string; count: string; total_value: string }>(
-      `SELECT buyer, COUNT(*) AS count, COALESCE(SUM(value_amount),0) AS total_value
-       FROM homepage_signals
-       WHERE (${likeOr("title")}) AND buyer IS NOT NULL AND buyer != ''
-       GROUP BY buyer`,
-      likeTerms
-    ).catch(() => ({ rows: [] as any[] }));
-    for (const r of sigsR.rows as any[]) {
-      const district = matchDistrict(String(r.buyer || ""));
-      if (!district) continue;
-      const e = merged.get(district) ?? { contracts: 0, planning: 0, value: 0 };
-      e.contracts += parseInt(r.count || "0");
-      e.value += parseFloat(r.total_value || "0");
-      merged.set(district, e);
-    }
+    try {
+      const planningR = await pool.query<{ district: string; count: string }>(
+        `SELECT local_authority AS district, COUNT(*) AS count
+         FROM planning_applications
+         WHERE ((${likeOr("description")}) OR (${likeOr("applicant_name")}))
+           AND local_authority IS NOT NULL
+         GROUP BY local_authority ORDER BY count DESC LIMIT 150`,
+        likeTerms
+      );
+      const byDistrict = new Map<string, number>();
+      for (const r of planningR.rows as any[]) {
+        const raw = String(r.district || "").trim();
+        const district = matchDistrict(raw) ?? (DISTRICT_CENTROIDS[raw] ? raw : null);
+        if (!district) continue;
+        byDistrict.set(district, (byDistrict.get(district) ?? 0) + parseInt(r.count || "0"));
+      }
+      for (const [district, count] of byDistrict) {
+        const ll = DISTRICT_CENTROIDS[district];
+        if (!ll || !count) continue;
+        planningPoints.push({ name: district, lat: ll[0], lon: ll[1], value: count, status: "observed", detail: `${count} matching planning application${count === 1 ? "" : "s"}`, geo: "notice_region" });
+      }
+      if (!planningPoints.length) planningState = "empty";
+    } catch { planningState = "failed"; }
   }
 
-  // ── 4. Private-sector DEMAND layer (real market signals, not procurement) ─────
-  // This is what makes the map answer "where is the demand for what I sell?".
-  // A keyword routes to a real demand proxy: property completions / new builds
-  // (roofing, construction, home-improvement), vehicle density (cars/EV/fleet),
-  // or new-business formation (B2B services). Points are county/region centroids.
-  type DemandPoint = { name: string; lat: number; lon: number; demand: number; detail: string; value: number };
-  const demandPoints: DemandPoint[] = [];
+  // ── 3. Private-sector DEMAND layer — one evidence basis per interpretation,
+  // with explicit zero/unknown handling, as-of dates and staleness. ─────────────
+  let demandState: SourceState = pool ? "ok" : "failed";
+  let demandGrade: "C" | "D" = "D";
+  let demandSourceName = "—";
+  let demandUnit = "demand signal";
+  let demandNote: string | null = null;
+  let demandAsOf: string | null = null;
+  const demandPoints: LayerPoint[] = [];
   if (pool) {
-    const src = detectDemandSource(q);
     try {
-      const { getCountyPropertyDemand, getRegionalVehicleDemand, getCountyBusinessDemand, getCountySectorDensity } =
-        await import("./signals/market-intel.js");
-      if (src === "property") {
-        for (const p of await getCountyPropertyDemand(pool)) {
+      const mi = await import("./signals/market-intel.js");
+      if (interp.demandBasis === "property") {
+        demandSourceName = "HM Land Registry";
+        demandAsOf = (await mi.getLatestIngestMeta(pool, "land_registry_transactions"))?.fetchedAt ?? null;
+        const useNewBuild = interp.newBuildIntent;
+        demandUnit = useNewBuild ? "new-build completions" : "property completions";
+        demandGrade = useNewBuild ? "C" : "D";
+        demandNote = useNewBuild
+          ? "New-build completions per county (price-paid data). A 0 is a genuine zero in the covered period, not missing data."
+          : "Property transaction completions per county (price-paid data) — activity context, not confirmed buyers.";
+        for (const p of await mi.getCountyPropertyDemand(pool)) {
           const ll = COUNTY_CENTROIDS[p.place.toUpperCase()];
           if (!ll) continue;
-          // For roofing/new-build intent, weight toward new builds when present.
-          const newBuildIntent = /\broof|new build|construction|scaffold|cladding|guttering\b/i.test(q);
-          const magnitude = newBuildIntent && p.secondary ? p.secondary : p.value;
-          demandPoints.push({ name: titleCaseCounty(p.place), lat: ll[0], lon: ll[1], demand: magnitude, detail: p.detail, value: 0 });
+          const m = pickMagnitude(p.value, p.secondary, useNewBuild);
+          demandPoints.push({ name: titleCaseCounty(p.place), lat: ll[0], lon: ll[1], value: m.value, status: m.status, detail: p.detail, geo: "county" });
         }
-      } else if (src === "vehicle") {
-        const consumerAuto = isConsumerAutomotive(q);
-        // For a consumer accessory (car diffuser etc.), affluent regions matter more
-        // than raw car count — tilt by ONS discretionary spend, like consumer goods.
-        let regionTilt: Record<string, number> = {};
-        if (consumerAuto) {
-          // Lightweight affluence tilt by region (relative disposable income index).
-          regionTilt = { "London": 1.25, "South East": 1.20, "East of England": 1.05, "South West": 1.0, "Scotland": 0.95, "West Midlands": 0.92, "East Midlands": 0.92, "Yorkshire": 0.9, "North West": 0.9, "Wales": 0.85, "North East": 0.85, "Northern Ireland": 0.85 };
-        }
-        for (const p of await getRegionalVehicleDemand(pool)) {
+      } else if (interp.demandBasis === "vehicle") {
+        demandSourceName = "DVLA";
+        demandAsOf = (await mi.getLatestIngestMeta(pool, "dvla_ods_regional"))?.fetchedAt ?? null;
+        const fleetIntent = /\bfleet|company car|lease|hgv|haulage|logistics\b/i.test(q);
+        demandUnit = fleetIntent ? "fleet/company vehicles" : "licensed vehicles";
+        demandNote = interp.consumerAuto
+          ? "Licensed vehicles per region (DVLA) — the addressable car-owning consumer base. Regional data, so points are region-level."
+          : fleetIntent
+            ? "Fleet/company-registered vehicles per region (DVLA)."
+            : interp.evIntent
+              ? "Total licensed vehicles per region (DVLA). Regional EV splits are not held — national EV figures appear under Market signals."
+              : "Licensed vehicles per region (DVLA) — market-size context.";
+        for (const p of await mi.getRegionalVehicleDemand(pool)) {
           const ll = REGION_CENTROIDS[p.place] ?? REGION_CENTROIDS[p.place.replace(/ and The Humber/i, "")];
           if (!ll) continue;
-          const evIntent = /\bev\b|electric|charg|zero emission\b/i.test(q);
-          let magnitude = evIntent && p.secondary ? p.secondary : p.value;
-          let detail = p.detail;
-          if (consumerAuto) {
-            // Car-owning consumer market, weighted by regional disposable income.
-            magnitude = Math.round(p.value * (regionTilt[p.place] ?? 0.9));
-            detail = `${p.value.toLocaleString("en-GB")} cars on the road — your addressable car-owning consumer market`;
-          }
-          demandPoints.push({ name: p.place, lat: ll[0], lon: ll[1], demand: magnitude, detail, value: 0 });
+          const m = pickMagnitude(p.value, p.secondary, fleetIntent);
+          demandPoints.push({ name: p.place, lat: ll[0], lon: ll[1], value: m.value, status: m.status, detail: p.detail, geo: "region" });
         }
-      } else if (src === "business") {
-        for (const p of await getCountyBusinessDemand(pool)) {
+      } else if (interp.demandBasis === "business") {
+        demandSourceName = "Companies House";
+        demandAsOf = (await mi.getLatestIngestMeta(pool, "ch_new_businesses"))?.fetchedAt ?? null;
+        demandGrade = "C";
+        demandUnit = "new incorporations";
+        demandNote = "New company incorporations per county (Companies House) — new firms set up supply chains within weeks of forming.";
+        for (const p of await mi.getCountyBusinessDemand(pool)) {
           const ll = COUNTY_CENTROIDS[p.place.toUpperCase()];
           if (!ll) continue;
-          demandPoints.push({ name: titleCaseCounty(p.place), lat: ll[0], lon: ll[1], demand: p.value, detail: p.detail, value: 0 });
+          demandPoints.push({ name: titleCaseCounty(p.place), lat: ll[0], lon: ll[1], value: p.value, status: p.value === 0 ? "zero" : "observed", detail: p.detail, geo: "registered_address" });
         }
-      } else if (src === "consumer") {
-        // Consumer goods/services: CH SIC-code density by county = real competitive
-        // landscape. "perfumes" → where beauty/retail businesses are concentrated
-        // (proven market) or sparse (opportunity gap). Falls back to population only
-        // when sector data is too sparse (<5 counties).
+      } else {
+        // Consumer goods/services: CH density in the matched category — raw sample
+        // counts, honestly labelled. No population proxies, no scaled distributions.
+        demandSourceName = "Companies House";
+        demandAsOf = (await mi.getLatestIngestMeta(pool, "ch_new_businesses"))?.fetchedAt ?? null;
         const chMatch = matchChSectors(q);
-        const sectorPoints = await getCountySectorDensity(pool, chMatch.sectors, chMatch.label);
-
-        if (sectorPoints.length >= 5) {
-          for (const p of sectorPoints) {
-            const ll = COUNTY_CENTROIDS[p.place.toUpperCase()];
-            if (!ll) continue;
-            demandPoints.push({ name: titleCaseCounty(p.place), lat: ll[0], lon: ll[1], demand: p.value, detail: p.detail, value: 0 });
+        if (chMatch.matched) {
+          const density = await mi.getCountySectorDensity(pool, chMatch.sectors, chMatch.label);
+          if (density.points.length >= 5) {
+            demandUnit = "recent registrations (sample)";
+            demandNote = `Where new ${chMatch.label} businesses are registering — a competition/market-activity signal from a ${density.sampleSize}-business Companies House sample${density.nationalTotal ? `; ~${density.nationalTotal.toLocaleString("en-GB")} registered nationally in these categories (CH count)` : ""}. Registered address, which may differ from trading location.`;
+            for (const p of density.points) {
+              const ll = COUNTY_CENTROIDS[p.place.toUpperCase()];
+              if (!ll) continue;
+              demandPoints.push({ name: titleCaseCounty(p.place), lat: ll[0], lon: ll[1], value: p.value, status: "observed", detail: p.detail, geo: "registered_address" });
+            }
           }
-        } else {
-          // Sparse sector data — supplement with total new incorporations by county
-          // (still better than generic population).
-          const bizPoints = await getCountyBusinessDemand(pool);
-          for (const p of bizPoints) {
+        }
+        if (!demandPoints.length) {
+          // No category mapping, or too sparse: show overall business formation and
+          // SAY that is what it is — never dress Retail up as the searched category.
+          demandGrade = "D";
+          demandUnit = "new incorporations";
+          demandNote = chMatch.matched
+            ? `Too few ${chMatch.label} registrations in the sample to map that category — showing overall new-business formation instead.`
+            : `No specific category mapping for “${q}” — showing overall new-business formation as general market context.`;
+          for (const p of await mi.getCountyBusinessDemand(pool)) {
             const ll = COUNTY_CENTROIDS[p.place.toUpperCase()];
             if (!ll) continue;
-            demandPoints.push({ name: titleCaseCounty(p.place), lat: ll[0], lon: ll[1], demand: p.value, detail: `${p.detail} · potential ${chMatch.label} buyers`, value: 0 });
+            demandPoints.push({ name: titleCaseCounty(p.place), lat: ll[0], lon: ll[1], value: p.value, status: p.value === 0 ? "zero" : "observed", detail: p.detail, geo: "registered_address" });
           }
         }
       }
     } catch (err) {
       console.warn("[map] demand layer failed:", String(err).slice(0, 120));
+      demandState = "failed";
     }
+    if (demandState === "ok" && !demandPoints.length) demandState = "empty";
+    if (demandState === "ok" && freshness(demandAsOf, now) === "stale") demandState = "stale";
   }
 
   // The DB work above ran while Contracts Finder was in flight — now fold it in.
-  await cfPromise;
+  const cfState = await cfPromise;
 
-  // Procurement/contract points (attach centroids server-side).
-  const contractPoints = [...merged.entries()]
+  // ── 4. Cached-signal fallback: ONLY when live Contracts Finder failed.
+  // homepage_signals is a cached slice of the same CF data — adding it on top of a
+  // live pull double-counts, so it is a substitute, never a supplement. ─────────
+  let usedCachedSignals = false;
+  const cachedAgg = new Map<string, { count: number; value: number }>();
+  if (cfState === "failed" && pool) {
+    try {
+      const sigsR = await pool.query<{ buyer: string; count: string; total_value: string }>(
+        `SELECT buyer, COUNT(*) AS count, COALESCE(SUM(value_amount),0) AS total_value
+         FROM homepage_signals
+         WHERE (${likeOr("title")}) AND buyer IS NOT NULL AND buyer != ''
+         GROUP BY buyer`,
+        likeTerms
+      );
+      for (const r of sigsR.rows as any[]) {
+        const district = matchDistrict(String(r.buyer || ""));
+        if (!district) continue;
+        const e = cachedAgg.get(district) ?? { count: 0, value: 0 };
+        e.count += parseInt(r.count || "0");
+        e.value += parseFloat(r.total_value || "0");
+        cachedAgg.set(district, e);
+      }
+      usedCachedSignals = cachedAgg.size > 0;
+    } catch { /* cache also unavailable — cfState stays failed */ }
+  }
+
+  // ── 5. Procurement lifecycle split: open ≠ awarded ≠ expired. ─────────────────
+  const lifecycle = splitNoticesByLifecycle(cfNotices, now);
+  function aggNotices(list: ProcurementNotice[]): Map<string, { count: number; value: number }> {
+    const m = new Map<string, { count: number; value: number }>();
+    for (const notice of list) {
+      const district = matchDistrict(notice.buyer) ?? matchDistrict(notice.region || "");
+      if (!district) continue;
+      const e = m.get(district) ?? { count: 0, value: 0 };
+      e.count++;
+      e.value += sumAwardedValue([notice]);
+      m.set(district, e);
+    }
+    return m;
+  }
+  const openAgg = aggNotices(lifecycle.open);
+  const awardedAgg = aggNotices(lifecycle.awarded);
+
+  function procPoints(agg: Map<string, { count: number; value: number }>, kind: "open" | "awarded"): LayerPoint[] {
+    const pts: LayerPoint[] = [];
+    for (const [name, v] of agg) {
+      const ll = DISTRICT_CENTROIDS[name];
+      if (!ll || !v.count) continue;
+      const valStr = kind === "awarded" && v.value > 0 ? ` · ${fmtMoney(v.value)} awarded` : "";
+      pts.push({ name, lat: ll[0], lon: ll[1], value: v.count, status: "observed", detail: `${v.count} ${kind === "open" ? "open notice" : "awarded contract"}${v.count === 1 ? "" : "s"}${valStr}`, geo: "buyer_name_inferred" });
+    }
+    return pts;
+  }
+  const openPoints = usedCachedSignals
+    ? [...cachedAgg.entries()].map(([name, v]) => {
+        const ll = DISTRICT_CENTROIDS[name];
+        return ll ? { name, lat: ll[0], lon: ll[1], value: v.count, status: "observed" as const, detail: `${v.count} cached procurement signal${v.count === 1 ? "" : "s"} (live source unavailable)`, geo: "buyer_name_inferred" as const } : null;
+      }).filter((p): p is NonNullable<typeof p> => !!p)
+    : procPoints(openAgg, "open");
+  const awardedPoints = usedCachedSignals ? [] : procPoints(awardedAgg, "awarded");
+
+  const layerState = (base: SourceState, pts: LayerPoint[]): SourceState =>
+    base !== "ok" ? base : (pts.some(p => p.status === "observed" && (p.value ?? 0) > 0) ? "ok" : "empty");
+  const procBase: SourceState = usedCachedSignals ? "cached" : cfState;
+
+  const layers: AtlasLayer[] = [
+    {
+      key: "procurement_open", label: "Open contracts", unit: "open notices", grade: "A",
+      source: usedCachedSignals ? "Contracts Finder (cached signals)" : "Contracts Finder (live)",
+      state: usedCachedSignals ? "cached" : layerState(cfState, openPoints),
+      asOf: usedCachedSignals ? null : now.toISOString(), period: "live",
+      note: "Open = not awarded, deadline not passed. Expired and awarded notices are excluded. Placed by buyer-organisation name — a national buyer may show at its HQ, not the delivery site.",
+      points: openPoints,
+    },
+    {
+      key: "procurement_awarded", label: "Awarded (historical)", unit: "awarded contracts", grade: "D",
+      source: "Contracts Finder (live)",
+      state: usedCachedSignals ? "cached" : layerState(cfState, awardedPoints),
+      asOf: now.toISOString(), period: "recent awards",
+      note: "Historical awards — evidence a buyer purchases this, not an open opportunity. Values are awarded sums only, never advertised estimates.",
+      points: awardedPoints,
+    },
+    {
+      key: "planning", label: "Planning", unit: "planning applications", grade: "B",
+      source: "PlanIt (UK planning applications)",
+      state: layerState(planningState, planningPoints),
+      asOf: null, period: "recent applications",
+      note: "Planning applications matching your term — explicit future work, before procurement begins. Coverage builds incrementally and varies by council.",
+      points: planningPoints,
+    },
+    {
+      key: "demand", label: "Market demand", unit: demandUnit, grade: demandGrade,
+      source: demandSourceName,
+      state: layerState(demandState, demandPoints),
+      asOf: demandAsOf, period: null,
+      note: demandNote,
+      points: demandPoints,
+    },
+  ];
+
+  const assembly = assembleAtlas(interp, layers);
+
+  // Legacy shape for the old /map page: procurement + planning record counts only.
+  // Demand is NEVER summed into a total — different units.
+  const legacy = new Map<string, { contracts: number; planning: number; value: number }>();
+  const bump = (name: string, c: number, p: number, v: number) => {
+    const e = legacy.get(name) ?? { contracts: 0, planning: 0, value: 0 };
+    e.contracts += c; e.planning += p; e.value += v;
+    legacy.set(name, e);
+  };
+  for (const [name, v] of (usedCachedSignals ? cachedAgg : openAgg)) bump(name, v.count, 0, 0);
+  if (!usedCachedSignals) for (const [name, v] of awardedAgg) bump(name, v.count, 0, v.value);
+  for (const p of planningPoints) bump(p.name, 0, p.value ?? 0, 0);
+  const districts = [...legacy.entries()]
     .map(([name, v]) => {
       const ll = DISTRICT_CENTROIDS[name];
       return { name, lat: ll?.[0] ?? null, lon: ll?.[1] ?? null, contracts: v.contracts, planning: v.planning, value: v.value, demand: 0, detail: "", total: v.contracts + v.planning };
     })
-    .filter(d => d.total > 0 && d.lat !== null);
-
-  // Merge demand into the same point list; demand contributes to total so dots size up.
-  const byName = new Map<string, any>();
-  for (const c of contractPoints) byName.set(c.name, c);
-  for (const d of demandPoints) {
-    const existing = byName.get(d.name);
-    if (existing) {
-      existing.demand += d.demand;
-      existing.detail = existing.detail || d.detail;
-    } else {
-      byName.set(d.name, { name: d.name, lat: d.lat, lon: d.lon, contracts: 0, planning: 0, value: d.value, demand: d.demand, detail: d.detail });
-    }
-  }
-
-  const districts = [...byName.values()]
-    .map(d => ({ ...d, total: (d.contracts || 0) + (d.planning || 0) + (d.demand || 0) }))
-    .filter(d => d.total > 0)
+    .filter(d => d.total > 0 && d.lat !== null)
     .sort((a, b) => b.total - a.total)
     .slice(0, 150);
 
-  const demandSource = detectDemandSource(q);
-  res.json({ query: q, districts, totalDistricts: districts.length, demandSource, hasDemand: demandPoints.length > 0 });
+  res.json({
+    query: q,
+    mode: interp.mode,
+    interpretation: {
+      summary: interp.summary,
+      mode: interp.mode,
+      direction: interp.direction,
+      demandBasis: interp.demandBasis,
+      leadRole: interp.leadRole,
+      leadHeading: interp.leadHeading,
+      leadNote: interp.leadNote,
+    },
+    layers: layers.map(l => ({
+      key: l.key, label: l.label, unit: l.unit, grade: l.grade,
+      gradeLabel: GRADE_LABELS[l.grade], source: l.source, state: l.state,
+      asOf: l.asOf, period: l.period, note: l.note,
+      pointCount: l.points.filter(p => p.status === "observed" && (p.value ?? 0) > 0).length,
+    })),
+    places: assembly.places,
+    rankedBy: assembly.rankedBy,
+    insufficient: assembly.insufficient,
+    message: assembly.message,
+    openCount: usedCachedSignals ? null : lifecycle.open.length,
+    awardedCount: usedCachedSignals ? null : lifecycle.awarded.length,
+    excludedExpired: usedCachedSignals ? null : lifecycle.closed.length,
+    awardedValue: usedCachedSignals ? null : sumAwardedValue(lifecycle.awarded),
+    districts, totalDistricts: districts.length,
+    demandSource: interp.demandBasis, hasDemand: demandPoints.some(p => (p.value ?? 0) > 0),
+  });
 }));
 
 // ── Named leads (the WHO behind the WHERE) ────────────────────────────────────
 // Shared by /api/leads, /preview, and the sector pages. Turns a free-text query
 // ("design services", "IT support") into a list of named, newly-registered UK
 // companies in the matching sector(s) — warm prospects, not confirmed buyers.
-type LeadsPayload = import("./signals/market-intel.js").NamedBusinessResult;
+type LeadsPayload = import("./signals/market-intel.js").NamedBusinessResult & {
+  role: "prospects" | "competitors" | "none";
+  heading: string;
+  note: string;
+  totalIsCounted: boolean; // estimatedTotal is a real CH count, not an extrapolation
+};
 async function fetchLeadsForQuery(
   q: string,
-  opts: { county?: string; limit?: number } = {},
+  opts: { county?: string; limit?: number; mode?: string } = {},
 ): Promise<LeadsPayload> {
-  const empty: LeadsPayload = { businesses: [], sampleSize: 0, estimatedTotal: 0, label: "" };
+  const empty: LeadsPayload = { businesses: [], sampleSize: 0, estimatedTotal: 0, label: "", role: "none", heading: "", note: "", totalIsCounted: false };
   if (!pool || !q.trim()) return empty;
   try {
     const { getNamedBusinessesBySector } = await import("./signals/market-intel.js");
-    // Tight SIC-specific filter wins first — even when the demand router would
-    // call this "property" (e.g. "solar panels", "roofing", "electrician"), if
-    // we have an explicit SIC match for the trade we want THOSE businesses.
+    const interp = interpretQuery(q, opts.mode);
+    const framing = { role: interp.leadRole, heading: interp.leadHeading, note: interp.leadNote };
+
+    // Universal-B2B prospects: every new company plausibly needs this service, so
+    // the list is CROSS-SECTOR new incorporations — never new firms of the same kind.
+    if (interp.leadRole === "prospects" && interp.universalB2B && interp.direction !== "supplies_trade") {
+      const r = await getNamedBusinessesBySector(pool, [], "newly incorporated UK companies", { county: opts.county, limit: opts.limit, anySector: true });
+      return { ...r, ...framing, totalIsCounted: r.estimatedTotal > r.sampleSize };
+    }
+
+    // Same-sector list: tight SIC filter first ("roofing" → roofers), labelled by
+    // direction — competitors when the user sells the same thing, prospects when
+    // the user supplies that trade.
     const sicMatch = matchSicFilter(q);
     if (sicMatch) {
-      return await getNamedBusinessesBySector(pool, [], sicMatch.label, { ...opts, sicFilter: sicMatch.sics });
+      const r = await getNamedBusinessesBySector(pool, [], sicMatch.label, { county: opts.county, limit: opts.limit, sicFilter: sicMatch.sics });
+      return { ...r, ...framing, totalIsCounted: false };
     }
-    // No SIC match → check the broad demand source. Vehicle/property fall-throughs
-    // are sold to individuals or fleets — no B2B prospects to list, so return
-    // empty and let the frontend auto-hide the "Who to contact" panel.
-    const ds = detectDemandSource(q);
-    if (ds === "vehicle" || ds === "property") return empty;
-    // Fallback: broad sector bucket (matches whatever's freshest in Retail/Health/etc).
+
+    // Broad CH sector bucket — only when the query actually mapped to a category.
+    // No mapping → no list: never pass off "freshest in Retail" as the market.
     const m = matchChSectors(q);
-    return await getNamedBusinessesBySector(pool, m.sectors, m.label, opts);
+    if (!m.matched) return empty;
+    const r = await getNamedBusinessesBySector(pool, m.sectors, m.label, { county: opts.county, limit: opts.limit });
+    return { ...r, ...framing, totalIsCounted: r.estimatedTotal > r.sampleSize };
   } catch (err) {
     console.warn("[leads] failed:", String(err).slice(0, 120));
     return empty;
@@ -10471,9 +10628,10 @@ function chProfileUrl(num: string): string {
 app.get("/api/leads", asyncRoute(async (req, res) => {
   const q = String(req.query.q || "").trim();
   const county = String(req.query.county || "").trim() || undefined;
+  const mode = String(req.query.mode || "").trim() || undefined;
   const limit = Math.min(parseInt(String(req.query.limit || "25"), 10) || 25, 200);
-  if (!q) { res.json({ query: "", businesses: [], sampleSize: 0, estimatedTotal: 0, label: "" }); return; }
-  const result = await fetchLeadsForQuery(q, { county, limit });
+  if (!q) { res.json({ query: "", businesses: [], sampleSize: 0, estimatedTotal: 0, label: "", role: "none", heading: "", note: "", totalIsCounted: false }); return; }
+  const result = await fetchLeadsForQuery(q, { county, limit, mode });
   res.json({
     query: q,
     county: county ?? null,
@@ -10745,10 +10903,12 @@ app.get("/sector/:slug", asyncRoute(async (req, res) => {
   if (pool) {
     try {
       const mi = await import("./signals/market-intel.js");
-      [density, leads] = await Promise.all([
+      const [densityResult, leadsResult] = await Promise.all([
         mi.getCountySectorDensity(pool, sector.sectors, sector.label),
         mi.getNamedBusinessesBySector(pool, sector.sectors, sector.label, { limit: 18 }),
       ]);
+      density = densityResult.points;
+      leads = leadsResult;
     } catch (err) { console.warn("[sector] data failed:", String(err).slice(0, 120)); }
   }
   res.type("html").send(sectorPage(sector, density, leads, auth));
@@ -11049,12 +11209,14 @@ const KEYWORD_CH_SECTORS: { terms: string[]; sectors: string[]; label: string }[
     sectors: ["Food & Beverage", "Retail"], label: "food & grocery" },
 ];
 
-function matchChSectors(q: string): { sectors: string[]; label: string } {
+function matchChSectors(q: string): { sectors: string[]; label: string; matched: boolean } {
   const ql = q.toLowerCase();
   for (const entry of KEYWORD_CH_SECTORS) {
-    if (entry.terms.some(t => ql.includes(t))) return { sectors: entry.sectors, label: entry.label };
+    if (entry.terms.some(t => ql.includes(t))) return { sectors: entry.sectors, label: entry.label, matched: true };
   }
-  return { sectors: ["Retail"], label: "retail" };
+  // No category mapping for this term — callers must say so rather than
+  // presenting Retail as if it were the searched category.
+  return { sectors: ["Retail"], label: "retail", matched: false };
 }
 
 // Keyword → SPECIFIC 5-digit SIC codes. This is the tight filter used by
@@ -11153,42 +11315,8 @@ function matchSicFilter(q: string): { sics: string[]; label: string } | null {
   return null;
 }
 
-// Keyword → which demand-signal source(s) light up the map.
-// Checked in order: VEHICLE first (so "electric cars" beats the "electric" in the
-// property list), then PROPERTY, then BUSINESS, then CONSUMER as the catch-all.
-type DemandSource = "property" | "vehicle" | "business" | "consumer";
-const DEMAND_KEYWORD_MAP: { source: DemandSource; terms: string[]; word?: string[] }[] = [
-  { source: "vehicle",
-    terms: ["electric car", "electric vehicle", "vehicle", "fleet", "tyre", "valet", "automotive", "motor", "charge point", "charging", "haulage", "logistics", "dealership", "car dealer", "car park", "car wash", "minibus", "lorry", "hgv"],
-    word: ["car", "cars", "ev", "evs", "van", "vans", "mot", "lease", "truck", "trucks"] },
-  { source: "property",
-    terms: ["roof", "construction", "building", "builder", "extension", "loft", "window", "door", "solar", "scaffold", "plumb", "electrician", "electrical", "heating", "boiler", "kitchen", "bathroom", "driveway", "landscap", "fencing", "render", "plaster", "insulation", "conservatory", "groundwork", "joinery", "carpentry", "brick", "flooring", "guttering", "cladding", "damp", "estate agent", "property", "home improvement", "new build", "house", "housing", "refurb", "fit out", "fit-out"],
-    word: ["survey"] },
-  { source: "business",
-    terms: ["account", "legal", "solicitor", "consult", "marketing", "recruit", "it service", "software", "saas", "insurance", "bookkeep", "payroll", "advisory", "agency", "web design", "startup", "coworking", "co-working"],
-    word: ["hr", "b2b", "finance"] },
-];
-
-function detectDemandSource(q: string): DemandSource {
-  const ql = q.toLowerCase();
-  for (const { source, terms, word } of DEMAND_KEYWORD_MAP) {
-    if (terms.some(t => ql.includes(t))) return source;
-    if (word && word.some(w => new RegExp(`\\b${w}\\b`).test(ql))) return source;
-  }
-  // Anything else (perfume, fashion, food, electronics, services…) is treated as a
-  // consumer good — demand is mapped to population & disposable-income concentration.
-  return "consumer";
-}
-
-// Consumer automotive ACCESSORIES (car diffuser, air freshener, mats, car care…) are
-// sold to individual car owners, not fleets. They route to "vehicle" (car ownership is
-// the right base) but get a CONSUMER framing + disposable-income tilt — not the fleet
-// B2B language a fleet supplier would see.
-const CONSUMER_AUTO_TERMS = ["diffuser", "air freshener", "freshener", "car scent", "car fragrance", "car perfume", "car air", "accessor", "car care", "car mat", "seat cover", "car cover", "valet", "car wax", "car polish", "car cleaning", "car charger", "phone holder", "phone mount", "dash cam", "car gadget", "car kit", "car interior", "car styling", "car detailing"];
-function isConsumerAutomotive(q: string): boolean {
-  const ql = q.toLowerCase();
-  return CONSUMER_AUTO_TERMS.some(t => ql.includes(t));
-}
+// Demand-source routing (detectDemandSource, isConsumerAutomotive) now lives in
+// src/atlas/engine.ts — pure, unit-tested, imported at the top of this file.
 
 // ── Atlas (geo intelligence command centre) ───────────────────────────────────
 
