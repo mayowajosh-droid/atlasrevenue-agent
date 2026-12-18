@@ -8,17 +8,17 @@ direction-aware commercial intelligence product. Execution branch:
 
 | Workstream | Status |
 |---|---|
-| Forensic baseline (CURRENT_STATE.md) | PRODUCTION VERIFIED (read at HEAD 91b5071) |
-| Pure engine: src/atlas/engine.ts (interpretation, direction, grades, lifecycle, zero/unknown, staleness) | IMPLEMENTED |
-| Unit tests: src/atlas/engine.test.ts | TESTED |
-| /api/map/data v2: per-layer evidence model, source status, no mixed-unit totals, CF lifecycle split, cached-signals fallback only, geo confidence | IMPLEMENTED |
-| /api/leads: direction-aware (prospects vs competitors), honest sample/total labels | IMPLEMENTED |
+| Forensic baseline (CURRENT_STATE.md) | DONE (read at HEAD 91b5071) |
+| Pure engine: src/atlas/engine.ts (interpretation, direction, grades, lifecycle, zero/unknown, staleness) | TESTED (35 unit tests) |
+| Unit tests: src/atlas/engine.test.ts | TESTED (35/35; full suite 68/68) |
+| /api/map/data v2: per-layer evidence model, source status, no mixed-unit totals, CF lifecycle split, cached-signals fallback only, geo confidence | TESTED (failure path locally; positive path pending production) |
+| /api/leads: direction-aware (prospects vs competitors), honest sample/total labels | IMPLEMENTED (framing verified via map API; list needs production DB) |
 | Report heatmap honesty (REGION_DEMAND_INDEX labelling) | IMPLEMENTED |
-| Atlas frontend v2: modes, interpretation chip, grade badges, layer-true KPIs/ranks, race-safe fetches, source strip, insufficient state, mobile | IMPLEMENTED |
-| Adversarial QA pass (profiles from directive §25/§26) | TESTED (see TEST_EVIDENCE.md) |
-| Build + full test suite green | TESTED |
-| Production deploy + live verification | PRODUCTION VERIFIED (see DEPLOYMENT_LOG.md) |
-| Founder report + scorecard | DONE (FINAL_ACCEPTANCE_REPORT.md) |
+| Atlas frontend v2: modes, interpretation chip, grade badges, layer-true KPIs/ranks, race-safe fetches, source strip, insufficient state, mobile | TESTED (local, console-clean, 375px checked) |
+| Adversarial QA pass (profiles from directive §25/§26) | TESTED locally (10 framings correct; see TEST_EVIDENCE.md) |
+| Build + full test suite green | TESTED (tsc clean, 68/68) |
+| Production deploy + live verification | IN PROGRESS |
+| Founder report + scorecard | IN PROGRESS |
 
 ## Explicitly deferred (see REMAINING_DEPENDENCIES.md)
 
