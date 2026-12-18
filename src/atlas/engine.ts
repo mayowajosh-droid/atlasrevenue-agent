@@ -49,14 +49,14 @@ export type AtlasLayer = {
   points: LayerPoint[];
 };
 
-export type AtlasPlaceMetric = { value: number | null; status: MetricStatus; detail?: string };
+export type AtlasPlaceMetric = { value: number | null; status: MetricStatus; detail?: string; grade?: EvidenceGrade; geo?: LayerPoint["geo"] };
 
 export type AtlasPlace = {
   name: string;
   lat: number;
   lon: number;
   metrics: Partial<Record<AtlasLayer["key"], AtlasPlaceMetric>>;
-  grade: EvidenceGrade;    // best grade with an observed metric at this place
+  grade: EvidenceGrade;    // grade of ranked observation, never inherited from another layer
   geo: LayerPoint["geo"];
 };
 
@@ -157,33 +157,33 @@ export function interpretQuery(rawQuery: string, modeInput?: string | null): Que
   if (mode === "competitors") {
     leadRole = "competitors";
     leadHeading = "Competitive landscape — newly registered businesses in this market";
-    leadNote = "These companies sell what you searched for. They are your competition, not your buyers.";
+    leadNote = "Check each company’s actual services and trading area before treating it as a competitor.";
   } else if (direction === "supplies_trade") {
     leadRole = "prospects";
     leadHeading = "Potential trade customers — newly registered businesses in this trade";
-    leadNote = "You supply this trade, so these newly registered businesses are plausible buyers. New firms are setting up supply chains now. Unverified — treat as warm prospects.";
+    leadNote = "These registrations may identify businesses in your target trade. Their purchasing needs and budgets are unverified.";
   } else if (universalB2B) {
     leadRole = "prospects";
     leadHeading = "Potential buyers — newly incorporated UK companies";
-    leadNote = "Nearly every new company needs this service soon after incorporation. These are cross-sector new registrations (Companies House), not confirmed enquiries.";
+    leadNote = "Cross-sector Companies House registrations are starting points for research, not confirmed enquiries. Check trading status, location and fit.";
   } else {
     // Selling to the market: a same-sector list would be competitors, which is still
     // useful intelligence — but labelled honestly.
     leadRole = "competitors";
-    leadHeading = "Competitive landscape — businesses selling the same thing";
-    leadNote = "Newly registered businesses in this category are your competitors, not your buyers. Use this to judge market saturation.";
+    leadHeading = "Competitive landscape — possible peers";
+    leadNote = "These registrations may include peers or partners. They do not establish active competition, saturation or buyer interest.";
   }
 
   const basisLabel: Record<DemandBasis, string> = {
     property: newBuildIntent ? "new-build completions (Land Registry)" : "property transactions (Land Registry)",
     vehicle: consumerAuto ? "car ownership (DVLA) — consumer accessory market" : "vehicle parc (DVLA)",
     business: "new company formation (Companies House)",
-    consumer: "business density in this category (Companies House)",
+    consumer: "company registration sample where available (Companies House)",
   };
 
   const modeLabel = mode === "buyers" ? "finding buyers" : mode === "demand" ? "mapping emerging demand" : "sizing the competition";
   const dirLabel = direction === "supplies_trade" ? " You supply this trade, so businesses in it are treated as prospects." : "";
-  const summary = `Interpreted as ${modeLabel} for “${query}”. Demand proxy: ${basisLabel[demandBasis]}.${dirLabel}`;
+  const summary = `Interpreted as ${modeLabel} for “${query}”. Market context: ${basisLabel[demandBasis]}.${dirLabel}`;
 
   return { query, mode, direction, demandBasis, consumerAuto, universalB2B, newBuildIntent, evIntent, leadRole, leadHeading, leadNote, summary };
 }
@@ -198,13 +198,11 @@ export function pickMagnitude(
   secondary: number | null | undefined,
   useSecondary: boolean,
 ): { value: number | null; status: MetricStatus; usedSecondary: boolean } {
-  if (!useSecondary) {
-    return { value: primary, status: primary === 0 ? "zero" : "observed", usedSecondary: false };
+  const value = useSecondary ? secondary : primary;
+  if (value == null || !Number.isFinite(value) || value < 0) {
+    return { value: null, status: "unknown", usedSecondary: useSecondary };
   }
-  if (secondary === null || secondary === undefined) {
-    return { value: null, status: "unknown", usedSecondary: true };
-  }
-  return { value: secondary, status: secondary === 0 ? "zero" : "observed", usedSecondary: true };
+  return { value, status: value === 0 ? "zero" : "observed", usedSecondary: useSecondary };
 }
 
 // ── Freshness ──────────────────────────────────────────────────────────────────
@@ -214,13 +212,22 @@ export const STALE_AFTER_DAYS = 120;
 export function freshness(asOfIso: string | null | undefined, now = new Date(), staleDays = STALE_AFTER_DAYS): "ok" | "stale" | "unknown" {
   if (!asOfIso) return "unknown";
   const t = new Date(asOfIso).getTime();
-  if (!Number.isFinite(t)) return "unknown";
+  if (!Number.isFinite(t) || !Number.isFinite(now.getTime()) || t > now.getTime()) return "unknown";
   return (now.getTime() - t) > staleDays * 86_400_000 ? "stale" : "ok";
 }
 
 // ── Procurement lifecycle ──────────────────────────────────────────────────────
 
 export type LifecycleNotice = {
+  source?: string;
+  type?: string;
+  processId?: string | null;
+  lotId?: string | null;
+  publishedDate?: string | null;
+  updatedDate?: string | null;
+  currency?: string | null;
+  description?: string;
+  awardedSupplier?: string;
   id?: string;
   title?: string;
   buyer?: string;
@@ -236,38 +243,86 @@ export type LifecycleSplit<N extends LifecycleNotice> = {
   open: N[];
   awarded: N[];
   closed: N[];
+  unknown: N[];
+  superseded: N[];
 };
 
-const AWARD_VALUE_CAP = 2_000_000_000; // bad source data guard (observed £18bn rows)
-
-/** Split notices into open / awarded (historical) / closed-expired.
- *  Open requires a non-awarded status AND a deadline that has not passed
- *  (an absent deadline with an open-ish status counts as open). */
-export function splitNoticesByLifecycle<N extends LifecycleNotice>(notices: N[], now = new Date()): LifecycleSplit<N> {
-  const open: N[] = [];
-  const awarded: N[] = [];
-  const closed: N[] = [];
-  const nowMs = now.getTime();
-  for (const n of notices) {
-    const status = (n.status || "").toLowerCase();
-    const isAwarded = /award/.test(status) || !!n.awardedDate || (n.awardedValue ?? 0) > 0;
-    if (isAwarded) { awarded.push(n); continue; }
-    if (/cancel|withdraw|closed|unsuccessful/.test(status)) { closed.push(n); continue; }
-    const dl = n.deadlineDate ? new Date(n.deadlineDate).getTime() : NaN;
-    if (Number.isFinite(dl) && dl < nowMs) { closed.push(n); continue; }
-    open.push(n);
-  }
-  return { open, awarded, closed };
+// JavaScript accepts impossible dates such as 30 February and silently rolls
+// them into March. Reject them. An unspecified time uses midnight UTC so a
+// date-only deadline can never remain actionable beyond its stated date.
+function instant(raw?: string | null): number {
+  const iso = raw?.trim() || "";
+  if (!/^\d{4}-\d{2}-\d{2}(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?$/i.test(iso)) return NaN;
+  const day = new Date(iso.slice(0,10));
+  if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0,10) !== iso.slice(0,10)) return NaN;
+  return Date.parse(iso.length > 10 && !/(?:z|[+-]\d\d:?\d\d)$/i.test(iso) ? iso+"Z" : iso);
 }
 
-/** Sum awarded spend only — never advertised estimates — with a per-notice cap. */
-export function sumAwardedValue(notices: LifecycleNotice[]): number {
-  let total = 0;
+type Stage = "open" | "awarded" | "closed" | "unknown";
+function classify(n: LifecycleNotice, now: number): Stage {
+  const status = (n.status || "").toLowerCase().trim().replace(/[_-]+/g, " ");
+  const kind = (n.type || "").toLowerCase().replace(/[_-]+/g, " ");
+  if (/cancel|withdraw|unsuccessful|not\s*awarded|no\s*award|terminated|abandon|void|revoked|expired|superseded/.test(status)
+    || /cancel|withdraw|terminat|revoked/.test(kind)) return "closed";
+  if (!Number.isFinite(now) || /draft|pending|proposed|planned|future|preliminary|prior information|engagement|pipeline/.test(status + " " + kind)) return "unknown";
+  if (n.publishedDate && !(instant(n.publishedDate) <= now)) return "unknown";
+  if (n.awardedDate && !(instant(n.awardedDate) <= now)) return "unknown";
+  if (/^(?:awarded|contract awarded|award|contract award)$/.test(status)) return "awarded";
+  if (/^(?:closed|complete|completed|inactive|ended)$/.test(status)) return "closed";
+  if (!status && n.awardedDate && (n.awardedSupplier?.trim() || (n.awardedValue ?? 0) > 0)) return "awarded";
+  if (/award|early\s*engagement|future\s*opportunity|pin\b|planning/.test(kind)
+      || n.awardedDate || n.awardedSupplier?.trim() || (n.awardedValue ?? 0) > 0) return "unknown";
+  const deadline = instant(n.deadlineDate);
+  if (!Number.isFinite(deadline)) return "unknown";
+  if (deadline <= now) return "closed";
+  return /^(?:open|active|live|open for applications)$/.test(status) ? "open" : "unknown";
+}
+
+// A shared process identifier (e.g. OCID) can join feeds. Bare notice IDs
+// are scoped to source. Never collapse distinct lots or title-only matches.
+function revisions<N extends LifecycleNotice>(notices: N[], now: number) {
+  const chosen = new Map<string, N>();
+  const superseded: N[] = [];
+  const safety = { open: 0, awarded: 1, unknown: 2, closed: 3 };
   for (const n of notices) {
-    const v = n.awardedValue ?? 0;
-    if (v > 0) total += Math.min(v, AWARD_VALUE_CAP);
+    const key = JSON.stringify([n.processId?.trim() ? ["process", n.processId.trim()]
+      : n.id?.trim() ? ["notice", n.source, n.id.trim()] : ["record", n], n.lotId || null]);
+    const prior = chosen.get(key);
+    if (!prior) { chosen.set(key, n); continue; }
+    const prev = instant(prior.updatedDate || prior.publishedDate);
+    const next = instant(n.updatedDate || n.publishedDate);
+    // Prefer a dated amendment. If the order cannot be established,
+    // a cancellation or ambiguous record takes precedence over an open bid.
+    const replace = next > prev || (!(prev > next) && safety[classify(n, now)] > safety[classify(prior, now)]);
+    if (replace) chosen.set(key, n);
+    superseded.push(replace ? prior : n);
   }
-  return total;
+  return { current: [...chosen.values()], superseded };
+}
+
+export function deduplicateNotices<N extends LifecycleNotice>(notices: N[], now = new Date()): N[] {
+  return revisions(notices, now.getTime()).current;
+}
+
+export function splitNoticesByLifecycle<N extends LifecycleNotice>(notices: N[], now = new Date()): LifecycleSplit<N> {
+  const {current, superseded} = revisions(notices, now.getTime());
+  const result: LifecycleSplit<N> = { open: [], awarded: [], closed: [], unknown: [], superseded };
+  for (const n of current) result[classify(n, now.getTime())].push(n);
+  return result;
+}
+
+/** A withheld value stays inspectable on the source record. Never convert
+ *  an anomalous value or a framework ceiling to an invented smaller amount. */
+export function awardAmount(n: LifecycleNotice, now = new Date()): number | null {
+  const amount = n.awardedValue;
+  if (classify(n, now.getTime()) !== "awarded" || amount == null || !Number.isFinite(amount)
+    || amount <= 0 || amount >= 2_000_000_000 || (n.currency && n.currency.toUpperCase() !== "GBP")
+    || /framework|dynamic purchasing system|ceiling value|maximum potential value/i.test([n.title,n.description,n.type].join(" "))) return null;
+  return amount;
+}
+
+export function sumAwardedValue(notices: LifecycleNotice[], now = new Date()): number {
+  return deduplicateNotices(notices, now).reduce((sum, n) => sum + (awardAmount(n,now) ?? 0), 0);
 }
 
 // ── Assembly ───────────────────────────────────────────────────────────────────
@@ -278,65 +333,55 @@ export const MODE_LAYER_PREFERENCE: Record<AtlasMode, AtlasLayer["key"][]> = {
   competitors: ["demand", "procurement_awarded", "procurement_open", "planning"],
 };
 
-const GRADE_ORDER: EvidenceGrade[] = ["A", "B", "C", "D", "E"];
-
-function bestGrade(a: EvidenceGrade, b: EvidenceGrade): EvidenceGrade {
-  return GRADE_ORDER.indexOf(a) <= GRADE_ORDER.indexOf(b) ? a : b;
-}
-
-/** Merge layers into places. No cross-layer sums: each place keeps per-layer
- *  metrics; ranking uses the first mode-preferred layer that has observed data. */
+/** Only a fresh, observed, positive metric can determine a ranking.
+ * Unknown or stale procurement information cannot acquire grade A. */
 export function assembleAtlas(interp: QueryInterpretation, layers: AtlasLayer[]): AtlasAssembly {
-  const byName = new Map<string, AtlasPlace>();
-
+  const byPlace = new Map<string, AtlasPlace>();
+  const populated = new Set<AtlasLayer["key"]>();
   for (const layer of layers) {
+    if (layer.state !== "ok") continue;
     for (const p of layer.points) {
-      let place = byName.get(p.name);
+      if (!p.name.trim() || !Number.isFinite(p.lat) || !Number.isFinite(p.lon) || Math.abs(p.lat)>90 || Math.abs(p.lon)>180) continue;
+      // County and district names may collide. Do not move a marker to an
+      // unrelated centroid when changing the active layer.
+      const id = JSON.stringify([p.name,p.lat,p.lon]);
+      let place = byPlace.get(id);
       if (!place) {
-        place = { name: p.name, lat: p.lat, lon: p.lon, metrics: {}, grade: "E", geo: p.geo };
-        byName.set(p.name, place);
+        place = { name:p.name, lat:p.lat, lon:p.lon, metrics:{}, grade:"E", geo:p.geo };
+        byPlace.set(id, place);
       }
-      place.metrics[layer.key] = { value: p.value, status: p.status, detail: p.detail };
-      if (p.status === "observed" && p.value !== null && p.value > 0) {
-        place.grade = bestGrade(place.grade, layer.grade);
-      }
+      const positive = p.status === "observed" && p.value !== null && Number.isFinite(p.value) && p.value > 0;
+      const zero = p.value === 0 && p.status !== "unknown";
+      const grade = layer.key === "planning" || layer.key === "procurement_awarded"
+        ? (layer.grade === "E" ? "E" : "D") : layer.grade;
+      place.metrics[layer.key] = {
+        value: positive || zero ? p.value : null, status: positive ? "observed" : zero ? "zero" : "unknown",
+        grade: positive ? grade : "E", geo: p.geo, detail:p.detail,
+      };
+      if (positive) populated.add(layer.key);
     }
   }
-
-  const layerHasData = (key: AtlasLayer["key"]) => {
-    const layer = layers.find(l => l.key === key);
-    if (!layer || layer.state === "failed") return false;
-    return layer.points.some(p => p.status === "observed" && (p.value ?? 0) > 0);
-  };
-
-  let rankedBy: AtlasLayer["key"] | null = null;
-  for (const key of MODE_LAYER_PREFERENCE[interp.mode]) {
-    if (layerHasData(key)) { rankedBy = key; break; }
-  }
-
-  const places = [...byName.values()];
+  const rankedBy = MODE_LAYER_PREFERENCE[interp.mode].find(key => populated.has(key)) ?? null;
+  const places = [...byPlace.values()];
   if (rankedBy) {
-    const key = rankedBy;
-    places.sort((a, b) => {
-      const av = a.metrics[key]?.status === "observed" ? (a.metrics[key]?.value ?? 0) : -1;
-      const bv = b.metrics[key]?.status === "observed" ? (b.metrics[key]?.value ?? 0) : -1;
-      return bv - av;
-    });
+    for (const place of places) {
+      const metric = place.metrics[rankedBy];
+      place.grade = metric?.grade ?? "E";
+      place.geo = metric?.geo ?? place.geo;
+    }
+    places.sort((a,b) => ((b.metrics[rankedBy]?.value ?? -1) - (a.metrics[rankedBy]?.value ?? -1)) || a.name.localeCompare(b.name));
   }
-
-  const anyFailed = layers.some(l => l.state === "failed");
-  if (!rankedBy || places.length === 0) {
+  const anyFailed = layers.some(l => l.state !== "ok" && l.state !== "empty");
+  if (!rankedBy) {
     return {
-      places: [],
-      rankedBy: null,
-      insufficient: true,
+      places, rankedBy, insufficient:true,
       message: anyFailed
-        ? "Some data sources did not respond, and the remaining sources hold no evidence for this search. This is a coverage gap, not proof of zero demand — try again shortly or broaden the term."
-        : "We do not have sufficient evidence to map this search. No matching procurement records, planning applications or market data were found. Try a broader term, or one of the suggested categories.",
+        ? "Coverage gap. Some sources were unavailable or stale. No current ranking is supported. Try again later."
+        : "We do not have sufficient evidence to rank areas for this search. Try a broader term or another category.",
     };
   }
-
-  return { places: places.slice(0, 150), rankedBy, insufficient: false, message: null };
+  // Do not truncate other layers before the user changes filters.
+  return { places, rankedBy, insufficient:false, message:null };
 }
 
 // ── Display helpers (pure) ─────────────────────────────────────────────────────
