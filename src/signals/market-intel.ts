@@ -62,6 +62,18 @@ function signal(
   return { id, source, stat, geography, period, implication, sectors, formatted, fetchedAt, ...extra };
 }
 
+/** When the latest payload for a source was fetched — lets callers surface
+ *  "as of" dates and flag stale data instead of serving old numbers as current. */
+export async function getLatestIngestMeta(pool: Pool, source: string): Promise<{ fetchedAt: string } | null> {
+  try {
+    const r = await pool.query<{ fetched_at: string }>(
+      `SELECT fetched_at FROM canonical_ingest WHERE source = $1 ORDER BY fetched_at DESC LIMIT 1`,
+      [source],
+    );
+    return r.rows[0] ? { fetchedAt: new Date(r.rows[0].fetched_at).toISOString() } : null;
+  } catch { return null; }
+}
+
 async function getLatestPayload<T>(pool: Pool, source: string): Promise<T | null> {
   try {
     const r = await pool.query<{ raw_payload: unknown; fetched_at: string }>(
@@ -598,42 +610,44 @@ export async function getCountyBusinessDemand(pool: Pool): Promise<GeoDemandPoin
 }
 
 /** Companies House sector-specific density by county — competitive-landscape signal.
- *  Filters the CH businesses array by SIC-sector terms and groups by county.
- *  Uses sectorTotals to scale sample counts to estimated actuals — e.g. if we
- *  sampled 100 retail businesses from 7,500 total, a county with 5 in the sample
- *  gets scaled to ~375 estimated. */
+ *  Returns RAW sample counts (recent incorporations we actually hold), never a
+ *  geographically scaled estimate: the CH sampling process does not support
+ *  distributing the national total across counties. The national total (CH's own
+ *  `hits` count) is returned separately so callers can state it honestly. */
+export type SectorDensityResult = {
+  points: GeoDemandPoint[];
+  sampleSize: number;      // businesses in the sample that matched the sector
+  nationalTotal: number;   // CH API's own total hits for the sector(s), 0 if unknown
+};
+
 export async function getCountySectorDensity(
   pool: Pool,
   sectorFilter: string[],
   sectorLabel: string,
-): Promise<GeoDemandPoint[]> {
+): Promise<SectorDensityResult> {
   type ChSnapshot = {
     topCounties: { county: string; count: number }[];
     businesses: { sector: string; county: string; incorporatedOn: string }[];
     sectorTotals?: Record<string, number>;
   };
+  const empty: SectorDensityResult = { points: [], sampleSize: 0, nationalTotal: 0 };
   const data = await getLatestPayload<ChSnapshot>(pool, "ch_new_businesses");
-  if (!data?.businesses?.length) return [];
+  if (!data?.businesses?.length) return empty;
 
   const filterLc = sectorFilter.map(s => s.toLowerCase());
   const filtered = data.businesses.filter(b =>
     b.sector && filterLc.some(sf => b.sector.toLowerCase().includes(sf)),
   );
-  if (!filtered.length) return [];
+  if (!filtered.length) return empty;
 
-  // Scale factor: if sectorTotals says there are 7,500 Retail businesses but we
-  // only sampled 100, multiply each county count by 75 for estimated actuals.
-  let scaleFactor = 1;
+  // CH's own national count for the sector(s) — a real figure, reported as-is.
+  let nationalTotal = 0;
   if (data.sectorTotals) {
-    let totalHits = 0;
     for (const sf of sectorFilter) {
       const sfLc = sf.toLowerCase();
       for (const [sector, hits] of Object.entries(data.sectorTotals)) {
-        if (sector.toLowerCase().includes(sfLc)) totalHits += hits;
+        if (sector.toLowerCase().includes(sfLc)) nationalTotal += hits;
       }
-    }
-    if (totalHits > filtered.length) {
-      scaleFactor = totalHits / filtered.length;
     }
   }
 
@@ -642,21 +656,20 @@ export async function getCountySectorDensity(
     if (b.county) byCty[b.county] = (byCty[b.county] ?? 0) + 1;
   }
 
-  const scaled = Object.entries(byCty).map(([county, raw]) => ({
-    county,
-    estimated: Math.round(raw * scaleFactor),
-  }));
-  const avg = scaled.reduce((s, c) => s + c.estimated, 0) / scaled.length;
+  const counts = Object.entries(byCty).map(([county, raw]) => ({ county, raw }));
+  const avg = counts.reduce((s, c) => s + c.raw, 0) / counts.length;
 
-  return scaled
-    .filter(c => c.estimated > 0)
+  const points = counts
+    .filter(c => c.raw > 0)
     .map(c => ({
       place: c.county,
-      value: c.estimated,
-      detail: `~${fmt(c.estimated)} ${sectorLabel} businesses`
-        + (c.estimated >= avg * 1.5 ? " · proven market" : c.estimated <= avg * 0.5 ? " · opportunity gap" : " · active market"),
+      value: c.raw,
+      detail: `${fmt(c.raw)} recent ${sectorLabel} registrations (sample)`
+        + (c.raw >= avg * 1.5 ? " · dense market" : c.raw <= avg * 0.5 ? " · sparse in sample" : " · active market"),
     }))
     .sort((a, b) => b.value - a.value);
+
+  return { points, sampleSize: filtered.length, nationalTotal };
 }
 
 // ── Named businesses (the WHO behind the WHERE) ─────────────────────────────────
@@ -687,10 +700,11 @@ export async function getNamedBusinessesBySector(
   pool: Pool,
   sectorFilter: string[],
   label: string,
-  opts: { county?: string; limit?: number; sicFilter?: string[] } = {},
+  opts: { county?: string; limit?: number; sicFilter?: string[]; anySector?: boolean } = {},
 ): Promise<NamedBusinessResult> {
   type ChSnapshot = {
     businesses: NamedBusiness[];
+    totalFound?: number;
     sectorTotals?: Record<string, number>;
   };
   const empty: NamedBusinessResult = { businesses: [], sampleSize: 0, estimatedTotal: 0, label };
@@ -700,11 +714,15 @@ export async function getNamedBusinessesBySector(
   // SIC-code filtering is tighter than sector-bucket filtering: it returns only
   // businesses whose own CH SIC codes match the keyword (e.g. perfumes → 47750,
   // not all of Retail). Falls back to sector matching when no SIC filter given.
+  // anySector: cross-sector prospects (universal-B2B sellers: every new company
+  // plausibly needs accountants, IT, marketing…) — the whole sample qualifies.
   const sicSet = opts.sicFilter && opts.sicFilter.length
     ? new Set(opts.sicFilter)
     : null;
   let filtered: NamedBusiness[];
-  if (sicSet) {
+  if (opts.anySector) {
+    filtered = [...data.businesses];
+  } else if (sicSet) {
     filtered = data.businesses.filter(b => b.sicCodes && b.sicCodes.some(c => sicSet.has(c)));
   } else {
     const filterLc = sectorFilter.map(s => s.toLowerCase());
@@ -716,11 +734,13 @@ export async function getNamedBusinessesBySector(
 
   const sampleSize = filtered.length;
 
-  // Scale the sample up to the real market size using sectorTotals (the CH API's
-  // total `hits`), same approach as getCountySectorDensity. SIC-filtered queries
-  // skip scaling — the sample IS the estimate, not a slice of a larger bucket.
-  let scaleFactor = 1;
-  if (!sicSet && data.sectorTotals) {
+  // estimatedTotal is only ever a REAL counted figure from the CH API (sector
+  // `hits`, or `totalFound` for the whole incorporation window). When no counted
+  // figure exists, it equals the sample size — never a scaled extrapolation.
+  let countedTotal = sampleSize;
+  if (opts.anySector && data.totalFound && data.totalFound > sampleSize) {
+    countedTotal = data.totalFound;
+  } else if (!sicSet && !opts.anySector && data.sectorTotals) {
     let totalHits = 0;
     for (const sf of sectorFilter) {
       const sfLc = sf.toLowerCase();
@@ -728,7 +748,7 @@ export async function getNamedBusinessesBySector(
         if (sector.toLowerCase().includes(sfLc)) totalHits += hits;
       }
     }
-    if (totalHits > sampleSize) scaleFactor = totalHits / sampleSize;
+    if (totalHits > sampleSize) countedTotal = totalHits;
   }
 
   if (opts.county) {
@@ -750,7 +770,7 @@ export async function getNamedBusinessesBySector(
       sector: b.sector,
     })),
     sampleSize,
-    estimatedTotal: Math.round(sampleSize * scaleFactor),
+    estimatedTotal: countedTotal,
     label,
   };
 }
