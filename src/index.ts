@@ -1,3 +1,8 @@
+import { awardAmount } from "./atlas/engine.js";
+import { history as atlasHistory } from "./atlas/history.js";
+import { intent as atlasIntent } from "./atlas/intent.js";
+import { atlasWorkbench } from "./atlas/workbench.js";
+import { geoMatch, opportunity, sharedPull, planningStage } from "./atlas/records.js";
 import {
 generateAtlasRevenueReport,
   AtlasRevenueQualityGateError,
@@ -176,6 +181,7 @@ type CommentRow = {
 };
 
 type ProcurementNotice = {
+  processId?:string; currency?:string; delivery?:string; updatedDate?:string;
   source: "Contracts Finder" | "Find a Tender";
   id: string;
   title: string;
@@ -858,6 +864,9 @@ function normaliseNotice(raw: any, keyword: string): ProcurementNotice | null {
     contractStart: item.start || null,
     contractEnd: item.end || null,
     suitableForSme: typeof item.isSuitableForSme === "boolean" ? item.isSuitableForSme : null,
+    processId: typeof item.ocid==="string"?item.ocid:undefined, currency: String(item.currency || "GBP"),
+    updatedDate: item.lastEditedDate || undefined,
+    delivery: String(item.deliveryLocation || item.deliveryAddress?.locality || ""),
     url: noticeUrl(id),
     keyword
   };
@@ -930,28 +939,27 @@ function normaliseFindTenderRelease(release: any, keyword: string): ProcurementN
 
   const buyerName = decodeHtmlEntities(String(release?.buyer?.name || release?.parties?.find?.((party: any) => Array.isArray(party.roles) && party.roles.includes("buyer"))?.name || "Not stated"));
   const amount = tender?.value?.amount != null ? (Number(tender.value.amount) || null) : null;
-  const region = String(
-    tender?.items?.[0]?.deliveryAddresses?.[0]?.region ||
-    release?.parties?.[0]?.address?.region ||
-    ""
-  );
-
+  const awards = (Array.isArray(release.awards) ? release.awards : []).filter((a:any)=>a?.status==="active");
+  const award = awards.length === 1 ? awards[0] : null;
+  const sites = [...new Set<string>((tender.items||[]).flatMap((i:any)=>(i.deliveryAddresses||[]).map((a:any)=>String(a.locality||a.region||""))).filter(Boolean))];
+  const region = sites.length===1 ? sites[0] : "";
   return {
     source: "Find a Tender",
     id: String(release.id || release.ocid || ""),
     title,
     buyer: buyerName,
     description: String(tender.description || release.description || "").slice(0, 900),
-    status: String(tender.status || ""),
+    processId:release.ocid, delivery:region, currency: String(award?.value?.currency || tender.value?.currency || ""),
+    status: /cancel|withdraw|terminat/i.test(String(release.tag)+" "+tender.status) ? "cancelled" : awards.length ? "awarded" : String(tender.status || ""),
     type: Array.isArray(release.tag) ? release.tag.join(", ") : "",
     region,
     publishedDate: release.date || null,
     deadlineDate: tender?.tenderPeriod?.endDate || null,
-    awardedDate: release.date || null,
+    awardedDate: award?.date || null,
     valueLow: amount,
     valueHigh: amount,
-    awardedValue: amount,
-    awardedSupplier: "",
+    awardedValue: award?.value?.currency==="GBP" ? Number(award.value.amount)||null : null,
+    awardedSupplier: String(award?.suppliers?.[0]?.name||""),
     contractStart: release?.awards?.[0]?.contractPeriod?.startDate || tender?.contractPeriod?.startDate || null,
     contractEnd: release?.awards?.[0]?.contractPeriod?.endDate || tender?.contractPeriod?.endDate || null,
     suitableForSme: null,
@@ -3481,25 +3489,7 @@ function renderRegionHeatMap(data: ProcurementData, scan: ScanRecord): string {
     if (servedRegions.size === 0) servedRegions.add("London"); // default fallback
   }
 
-  // UK regional MARKET-SIZE index — a fixed, illustrative weighting derived from
-  // GVA + population + household spend shares. It describes how big each regional
-  // economy is, NOT measured demand for this company's product. Every surface that
-  // renders it must label it as an illustrative market-size index.
-  const REGION_DEMAND_INDEX: Record<string, number> = {
-    "London":        1.00, // highest consumer spend concentration
-    "South East":    0.82,
-    "North West":    0.58,
-    "West Midlands": 0.52,
-    "East England":  0.50,
-    "Yorkshire":     0.47,
-    "South West":    0.46,
-    "Scotland":      0.45,
-    "East Midlands": 0.40,
-    "Wales":         0.28,
-    "North East":    0.25,
-    "N. Ireland":    0.20,
-  };
-
+  if(!hasContractData)return '<p>No matching procurement figures for a regional comparison. Try Atlas to inspect market context separately.</p>';
   const companyRegion = areasServed;
 
   const tiles = regionList.map(r => {
@@ -3507,7 +3497,7 @@ function renderRegionHeatMap(data: ProcurementData, scan: ScanRecord): string {
     const isHome = !isNational && companyRegion.includes(r.name.toLowerCase().split(" ")[0]);
     // pct drives the heat colour. With contract data → notice density.
     // Without → regional consumer-demand index (only for served regions).
-    const demandIdx = REGION_DEMAND_INDEX[r.name] ?? 0.3;
+    const demandIdx = 0;
     const pct = hasContractData
       ? r.total / maxTotal
       : (isServed ? demandIdx : 0);
@@ -3546,7 +3536,7 @@ function renderRegionHeatMap(data: ProcurementData, scan: ScanRecord): string {
   const totalNotices = regionList.reduce((s, r) => s + r.total, 0);
   // Top demand region among served (coverage mode)
   const topDemand = [...servedRegions]
-    .sort((a, b) => (REGION_DEMAND_INDEX[b] ?? 0) - (REGION_DEMAND_INDEX[a] ?? 0))[0];
+    .sort((a, b) => (0) - (0))[0];
   const mapTitle = hasContractData
     ? `${totalNotices} notices across UK regions${topName ? ` — ${topName} leads` : ""}`
     : `Regional market-size index (illustrative)${topDemand ? ` — ${topDemand} is the largest regional economy you serve` : ""}`;
@@ -10218,29 +10208,35 @@ app.get("/intelligence", asyncRoute(async (req, res) => {
 
 // ── Map API — aggregate demand by district ────────────────────────────────────
 
-// In-process cache for the Atlas map's live Contracts Finder pulls (CF can take
-// 10–25s; repeats within the TTL answer instantly). Cleared wholesale at 200 keys.
-const mapCfCache = new Map<string, { at: number; notices: ProcurementNotice[] }>();
-const MAP_CF_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-
+// The national release feed is fetched once per TTL, then filtered locally.
+async function atlasFTS(){
+  const entries:ProcurementNotice[]=[];
+  const abort=AbortSignal.timeout(16000);
+  const end=new Date(), start=new Date(end.getTime()-90*86400000);
+  let url="https://www.find-tender.service.gov.uk/api/1.0/ocdsReleasePackages?limit=100&stages=tender&stages=award&updatedFrom="+start.toISOString().slice(0,19)+"&updatedTo="+end.toISOString().slice(0,19);
+  for(let i=0;i<3 && url;i++){
+    const resp=await fetch(url,{signal:abort,headers:{Accept:"application/json"}});
+    if(!resp.ok) throw Error("FTS unavailable");
+    const doc:any=await resp.json();
+    if(!Array.isArray(doc.releases))throw Error("Invalid releases");
+    for(const raw of doc.releases){const n=normaliseFindTenderRelease(raw,"");if(n)entries.push(n)}
+    url=typeof doc.links?.next==="string" && doc.links.next.startsWith("https://www.find-tender.service.gov.uk/")?doc.links.next:"";
+  }
+  return {notices:entries,total:entries.length,partial:!!url};
+}
 app.get("/api/map/data", asyncRoute(async (req, res) => {
-  const q = String(req.query.q || "").trim();
-  if (!q) { res.json({ query: "", districts: [], places: [], layers: [], rankedBy: null, insufficient: false, message: null }); return; }
+  const rawQuery=String(req.query.q||"").trim().slice(0,180);
+  const profile=atlasIntent(rawQuery);
+  const q=(profile.term||rawQuery).trim().slice(0,100);
+  if(q.length<2 || /[%_\\@]/.test(q)) {res.status(400).json({error:"Enter a service or product without special characters."});return}
+  res.set("Cache-Control","private, no-store");
   const qLower = q.toLowerCase();
   const interp = interpretQuery(q, String(req.query.mode || "buyers"));
   const now = new Date();
 
   const districtNames = Object.keys(DISTRICT_CENTROIDS);
 
-  // Fuzzy-match a buyer/organisation name to a known UK district centroid.
-  // This is NAME INFERENCE, not verified geography — the layers that use it say so.
-  function matchDistrict(text: string): string | null {
-    const t = text.toLowerCase();
-    for (const d of districtNames) {
-      if (t.includes(d.toLowerCase())) return d;
-    }
-    return null;
-  }
+  const matchDistrict=(v:string)=>geoMatch(v,districtNames);
 
   // Consumer-style search terms ("electric cars") rarely appear verbatim in
   // procurement titles, which use procurement language ("electric vehicles",
@@ -10255,7 +10251,7 @@ app.get("/api/map/data", asyncRoute(async (req, res) => {
     "bins": ["waste collection", "refuse", "recycling"],
     "computers": ["it hardware", "laptops", "end user devices"],
   };
-  const queryTerms = synonyms[qLower] ?? [q];
+  const queryTerms = Object.hasOwn(synonyms,qLower) ? synonyms[qLower] : [q];
 
   // SQL LIKE clauses for the query + its synonyms, so DB sources broaden too.
   const likeTerms = [qLower, ...queryTerms.map(t => t.toLowerCase())]
@@ -10263,87 +10259,23 @@ app.get("/api/map/data", asyncRoute(async (req, res) => {
     .map(t => `%${t}%`);
   const likeOr = (col: string) => likeTerms.map((_, i) => `LOWER(${col}) LIKE $${i + 1}`).join(" OR ");
 
-  // ── 1. Live Contracts Finder — CF regularly takes 10–25s, so the response
-  // respects a 12s deadline while each term's pull keeps running in the
-  // background (30s cap) to warm a 6h in-process cache: a retry lands instantly.
-  // Source state is explicit: slow is "still fetching", never fake zero demand. ─
-  const cfNotices: ProcurementNotice[] = [];
-  let cfWarming = false;
-  const cfPromise: Promise<SourceState> = (async () => {
-    type TermResult = { notices: ProcurementNotice[]; ok: boolean };
-    const terms = queryTerms.slice(0, 5);
-    const nowMs = Date.now();
-    const perTerm: Promise<TermResult>[] = terms.map(term => {
-      const key = term.toLowerCase();
-      const hit = mapCfCache.get(key);
-      if (hit && nowMs - hit.at < MAP_CF_CACHE_TTL_MS) {
-        return Promise.resolve({ notices: hit.notices, ok: true });
-      }
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 30_000);
-      return contractsFinderPage({ keywords: term }, term, 0, 100, ctrl.signal)
-        .then(r => {
-          if (mapCfCache.size > 200) mapCfCache.clear();
-          mapCfCache.set(key, { at: Date.now(), notices: r.notices });
-          return { notices: r.notices, ok: true };
-        })
-        .catch(() => ({ notices: [] as ProcurementNotice[], ok: false }))
-        .finally(() => clearTimeout(t));
-    });
-    const holders = perTerm.map(p => {
-      const h = { done: false, val: null as TermResult | null };
-      p.then(v => { h.done = true; h.val = v; });
-      return h;
-    });
-    await Promise.race([
-      Promise.all(perTerm),
-      new Promise<void>(r => setTimeout(r, 12_000)),
-    ]);
-    cfWarming = holders.some(h => !h.done);
-    const results = holders.filter(h => h.done && h.val).map(h => h.val!);
-    const seenNotice = new Set<string>();
-    let fulfilled = 0;
-    for (const r of results) {
-      if (!r.ok) continue;
-      fulfilled++;
-      for (const notice of r.notices) {
-        const key = notice.id || `${notice.title}|${notice.buyer}`;
-        if (seenNotice.has(key)) continue;
-        seenNotice.add(key);
-        cfNotices.push(notice);
-      }
-    }
-    return fulfilled === 0 ? "failed" : "ok";
-  })();
-
-  // ── 2. Planning applications (DB) ────────────────────────────────────────────
-  let planningState: SourceState = pool ? "ok" : "failed";
-  const planningPoints: LayerPoint[] = [];
-  if (pool) {
-    try {
-      const planningR = await pool.query<{ district: string; count: string }>(
-        `SELECT local_authority AS district, COUNT(*) AS count
-         FROM planning_applications
-         WHERE ((${likeOr("description")}) OR (${likeOr("applicant_name")}))
-           AND local_authority IS NOT NULL
-         GROUP BY local_authority ORDER BY count DESC LIMIT 150`,
-        likeTerms
-      );
-      const byDistrict = new Map<string, number>();
-      for (const r of planningR.rows as any[]) {
-        const raw = String(r.district || "").trim();
-        const district = matchDistrict(raw) ?? (DISTRICT_CENTROIDS[raw] ? raw : null);
-        if (!district) continue;
-        byDistrict.set(district, (byDistrict.get(district) ?? 0) + parseInt(r.count || "0"));
-      }
-      for (const [district, count] of byDistrict) {
-        const ll = DISTRICT_CENTROIDS[district];
-        if (!ll || !count) continue;
-        planningPoints.push({ name: district, lat: ll[0], lon: ll[1], value: count, status: "observed", detail: `${count} matching planning application${count === 1 ? "" : "s"}`, geo: "notice_region" });
-      }
-      if (!planningPoints.length) planningState = "empty";
-    } catch { planningState = "failed"; }
-  }
+  const terms=queryTerms.slice(0,5);
+  const requests=terms.map(t=>sharedPull("cf:"+t.toLowerCase(),()=>contractsFinderPage({keywords:t},t,0,100,AbortSignal.timeout(30000))));
+  requests.push(sharedPull("fts:recent",atlasFTS));
+  const waiting=Promise.all(requests);
+  const planningPoints:LayerPoint[]=[];
+  let planningState:SourceState=pool?"empty":"failed";
+  let planningRows:any[]=[];
+  if(pool)try{
+    const results=await pool.query(`SELECT DISTINCT ON (local_authority,reference) local_authority, reference, left(description,500) AS description, status, decision, received_date,CASE WHEN raw->>'url' LIKE 'https://%.gov.uk/%' THEN raw->>'url' ELSE NULL END AS url
+      FROM planning_applications WHERE reference IS NOT NULL AND received_date BETWEEN CURRENT_DATE - 180 AND CURRENT_DATE
+      AND (${likeOr("description")}) ORDER BY local_authority, reference,received_date DESC LIMIT 201`,likeTerms);
+    planningRows=results.rows.slice(0,200).map((row:any)=>({...row,stage:planningStage(row),area:matchDistrict(row.local_authority||"")||""})).filter((r:any)=>r.stage!=="excluded");
+    const counts=new Map<string,number>();
+    for(const r of planningRows)if(r.area)counts.set(r.area,(counts.get(r.area)||0)+1);
+    for(const [name,value] of counts){const [lat,lon]=DISTRICT_CENTROIDS[name];planningPoints.push({name,value,lat,lon,geo:"notice_region",status:"observed",detail:value+" applications · verify stage with council"})}
+    if(planningPoints.length)planningState="ok";
+  }catch{planningState="failed"}
 
   // ── 3. Private-sector DEMAND layer — one evidence basis per interpretation,
   // with explicit zero/unknown handling, as-of dates and staleness. ─────────────
@@ -10393,9 +10325,9 @@ app.get("/api/map/data", asyncRoute(async (req, res) => {
       } else if (interp.demandBasis === "business") {
         demandSourceName = "Companies House";
         demandAsOf = (await mi.getLatestIngestMeta(pool, "ch_new_businesses"))?.fetchedAt ?? null;
-        demandGrade = "C";
+        demandGrade = "D";
         demandUnit = "new incorporations";
-        demandNote = "New company incorporations per county (Companies House) — new firms set up supply chains within weeks of forming.";
+        demandNote = "New company incorporations per county (Companies House) — registered offices only. Buying intent unknown.";
         for (const p of await mi.getCountyBusinessDemand(pool)) {
           const ll = COUNTY_CENTROIDS[p.place.toUpperCase()];
           if (!ll) continue;
@@ -10442,101 +10374,67 @@ app.get("/api/map/data", asyncRoute(async (req, res) => {
     if (demandState === "ok" && freshness(demandAsOf, now) === "stale") demandState = "stale";
   }
 
-  // The DB work above ran while Contracts Finder was in flight — now fold it in.
-  const cfState = await cfPromise;
-
-  // ── 4. Cached-signal fallback: ONLY when live Contracts Finder failed.
-  // homepage_signals is a cached slice of the same CF data — adding it on top of a
-  // live pull double-counts, so it is a substitute, never a supplement. ─────────
-  let usedCachedSignals = false;
-  const cachedAgg = new Map<string, { count: number; value: number }>();
-  if (cfState === "failed" && pool) {
-    try {
-      const sigsR = await pool.query<{ buyer: string; count: string; total_value: string }>(
-        `SELECT buyer, COUNT(*) AS count, COALESCE(SUM(value_amount),0) AS total_value
-         FROM homepage_signals
-         WHERE (${likeOr("title")}) AND buyer IS NOT NULL AND buyer != ''
-         GROUP BY buyer`,
-        likeTerms
-      );
-      for (const r of sigsR.rows as any[]) {
-        const district = matchDistrict(String(r.buyer || ""));
-        if (!district) continue;
-        const e = cachedAgg.get(district) ?? { count: 0, value: 0 };
-        e.count += parseInt(r.count || "0");
-        e.value += parseFloat(r.total_value || "0");
-        cachedAgg.set(district, e);
-      }
-      usedCachedSignals = cachedAgg.size > 0;
-    } catch { /* cache also unavailable — cfState stays failed */ }
-  }
-
-  // ── 5. Procurement lifecycle split: open ≠ awarded ≠ expired. ─────────────────
-  const lifecycle = splitNoticesByLifecycle(cfNotices, now);
-  function aggNotices(list: ProcurementNotice[]): Map<string, { count: number; value: number }> {
-    const m = new Map<string, { count: number; value: number }>();
-    for (const notice of list) {
-      const district = matchDistrict(notice.buyer) ?? matchDistrict(notice.region || "");
-      if (!district) continue;
-      const e = m.get(district) ?? { count: 0, value: 0 };
-      e.count++;
-      e.value += sumAwardedValue([notice]);
-      m.set(district, e);
+  const pulls=await waiting;
+  const cfWarming=pulls.some(x=>x.state==="loading");
+  const complete=pulls.every(x=>x.state==="ok"&&!x.partial);
+  const available=pulls.some(x=>x.state==="ok");
+  const sources=pulls.map((x,i)=>({name:i===terms.length?"Find a Tender · national sample":"Contracts Finder · "+terms[i],state:x.state,partial:x.partial,at:x.at}));
+  const asOf=sources.filter(x=>x.at).map(x=>x.at!).sort()[0]||null;
+  const cfNotices=pulls.flatMap(x=>x.notices);
+  const lifecycle=splitNoticesByLifecycle(cfNotices,now);
+  const records=["open","awarded","closed","unknown"].flatMap(k=>
+    lifecycle[k as "open"|"awarded"|"closed"|"unknown"].filter(n=>n.id&&n.buyer!=="Not stated"&&terms.some(t=>keywordMatchesText((n.title+" "+n.description).toLowerCase(),t.toLowerCase())))
+    .map(n=>opportunity(n,k,matchDistrict,awardAmount(n,now),terms)));
+  const seen=new Set<string>();
+  const unique=records.filter(x=>{
+    const key=x.id;
+    if(seen.has(key))return false;
+    seen.add(key);return true
+  });
+  const trend=await atlasHistory(pool,q,unique.filter(x=>x.source==="Contracts Finder").map(x=>({id:x.id,buyer:x.buyer,area:x.area,published:x.published,kind:x.kind})),pulls.slice(0,-1).every(x=>x.state==="ok"&&!x.partial)).catch(()=>null);
+  const open=unique.filter(x=>x.kind==="open"),awards=unique.filter(x=>x.kind==="awarded");
+  function procPoints(list:typeof records):LayerPoint[]{
+    const out=new Map<string,LayerPoint>();
+    for(const x of list){
+      if(!x.area)continue;
+      const [lat,lon]=DISTRICT_CENTROIDS[x.area];
+      const point:LayerPoint=out.get(x.area)||{name:x.area,lat,lon,value:0,status:"observed",detail:"",geo:"notice_region"};
+      if(x.geo==="Buyer area")point.geo="buyer_name_inferred";
+      point.value=(point.value||0)+1;point.detail=point.value+" records · "+(point.geo==="buyer_name_inferred"?"includes inferred buyer area":"notice geography");
+      out.set(x.area,point);
     }
-    return m;
+    return [...out.values()];
   }
-  const openAgg = aggNotices(lifecycle.open);
-  const awardedAgg = aggNotices(lifecycle.awarded);
-
-  function procPoints(agg: Map<string, { count: number; value: number }>, kind: "open" | "awarded"): LayerPoint[] {
-    const pts: LayerPoint[] = [];
-    for (const [name, v] of agg) {
-      const ll = DISTRICT_CENTROIDS[name];
-      if (!ll || !v.count) continue;
-      const valStr = kind === "awarded" && v.value > 0 ? ` · ${fmtMoney(v.value)} awarded` : "";
-      pts.push({ name, lat: ll[0], lon: ll[1], value: v.count, status: "observed", detail: `${v.count} ${kind === "open" ? "open notice" : "awarded contract"}${v.count === 1 ? "" : "s"}${valStr}`, geo: "buyer_name_inferred" });
-    }
-    return pts;
-  }
-  const openPoints = usedCachedSignals
-    ? [...cachedAgg.entries()].map(([name, v]) => {
-        const ll = DISTRICT_CENTROIDS[name];
-        return ll ? { name, lat: ll[0], lon: ll[1], value: v.count, status: "observed" as const, detail: `${v.count} cached procurement signal${v.count === 1 ? "" : "s"} (live source unavailable)`, geo: "buyer_name_inferred" as const } : null;
-      }).filter((p): p is NonNullable<typeof p> => !!p)
-    : procPoints(openAgg, "open");
-  const awardedPoints = usedCachedSignals ? [] : procPoints(awardedAgg, "awarded");
-
-  const layerState = (base: SourceState, pts: LayerPoint[]): SourceState =>
-    base !== "ok" ? base : (pts.some(p => p.status === "observed" && (p.value ?? 0) > 0) ? "ok" : "empty");
-  const procBase: SourceState = usedCachedSignals ? "cached" : cfState;
-
+  const openPoints=procPoints(open), awardedPoints=procPoints(awards);
+  const layerState=(state:SourceState,pts:LayerPoint[]):SourceState=>state==="ok"&&!pts.length?"empty":state;
+  const cfState:SourceState=available?"ok":"failed";
   const layers: AtlasLayer[] = [
     {
       key: "procurement_open", label: "Open contracts", unit: "open notices", grade: "A",
-      source: usedCachedSignals ? "Contracts Finder (cached signals)" : "Contracts Finder (live)",
-      state: usedCachedSignals ? "cached" : layerState(cfState, openPoints),
-      asOf: usedCachedSignals ? null : now.toISOString(), period: "live",
-      note: "Open = not awarded, deadline not passed. Expired and awarded notices are excluded. Placed by buyer-organisation name — a national buyer may show at its HQ, not the delivery site.",
+      source: "Public notices",
+      state: layerState(cfState, openPoints),
+      asOf, period: "sample",
+      note: "Recognised open status with a future deadline. Check current terms. Buyer area is inferred when delivery geography cannot be matched.",
       points: openPoints,
     },
     {
       key: "procurement_awarded", label: "Awarded (historical)", unit: "awarded contracts", grade: "D",
-      source: "Contracts Finder (live)",
-      state: usedCachedSignals ? "cached" : layerState(cfState, awardedPoints),
-      asOf: now.toISOString(), period: "recent awards",
-      note: "Historical awards — evidence a buyer purchases this, not an open opportunity. Values are awarded sums only, never advertised estimates.",
+      source: "Public notices",
+      state: layerState(cfState, awardedPoints),
+      asOf, period: "award sample",
+      note: "Historical records. A related award may cover a broader scope than your search. No assumption of renewal.",
       points: awardedPoints,
     },
     {
-      key: "planning", label: "Planning", unit: "planning applications", grade: "B",
+      key: "planning", label: "Planning", unit: "planning applications", grade: "D",
       source: "PlanIt (UK planning applications)",
       state: layerState(planningState, planningPoints),
       asOf: null, period: "recent applications",
-      note: "Planning applications matching your term — explicit future work, before procurement begins. Coverage builds incrementally and varies by council.",
+      note: "Planning matches · 180 days, up to 200 records. Verify decisions. Purchasing unconfirmed. Coverage builds incrementally and varies by council.",
       points: planningPoints,
     },
     {
-      key: "demand", label: "Market demand", unit: demandUnit, grade: demandGrade,
+      key: "demand", label: "Market context", unit: demandUnit, grade: demandGrade,
       source: demandSourceName,
       state: layerState(demandState, demandPoints),
       asOf: demandAsOf, period: null,
@@ -10545,30 +10443,12 @@ app.get("/api/map/data", asyncRoute(async (req, res) => {
     },
   ];
 
-  const assembly = assembleAtlas(interp, layers);
-
-  // Legacy shape for the old /map page: procurement + planning record counts only.
-  // Demand is NEVER summed into a total — different units.
-  const legacy = new Map<string, { contracts: number; planning: number; value: number }>();
-  const bump = (name: string, c: number, p: number, v: number) => {
-    const e = legacy.get(name) ?? { contracts: 0, planning: 0, value: 0 };
-    e.contracts += c; e.planning += p; e.value += v;
-    legacy.set(name, e);
-  };
-  for (const [name, v] of (usedCachedSignals ? cachedAgg : openAgg)) bump(name, v.count, 0, 0);
-  if (!usedCachedSignals) for (const [name, v] of awardedAgg) bump(name, v.count, 0, v.value);
-  for (const p of planningPoints) bump(p.name, 0, p.value ?? 0, 0);
-  const districts = [...legacy.entries()]
-    .map(([name, v]) => {
-      const ll = DISTRICT_CENTROIDS[name];
-      return { name, lat: ll?.[0] ?? null, lon: ll?.[1] ?? null, contracts: v.contracts, planning: v.planning, value: v.value, demand: 0, detail: "", total: v.contracts + v.planning };
-    })
-    .filter(d => d.total > 0 && d.lat !== null)
-    .sort((a, b) => b.total - a.total)
-    .slice(0, 150);
-
+  for(const layer of layers)if(layer.state==="stale"||layer.state==="failed")layer.grade="E";
+  const assembly=assembleAtlas(interp,layers);
+  const origin=Object.entries(DISTRICT_CENTROIDS).find(([n])=>n.toLowerCase()===String(req.query.base||profile.location||"").toLowerCase())?.[1]||null;
+  const districts=assembly.places.map(p=>({name:p.name,lat:p.lat,lon:p.lon,contracts:p.metrics.procurement_open?.value??0,planning:p.metrics.planning?.value??0,total:assembly.rankedBy?p.metrics[assembly.rankedBy]?.value??0:0}));
   res.json({
-    query: q,
+    query:q,profile,origin,sources,complete,records:unique,trend,planningRows,
     mode: interp.mode,
     interpretation: {
       summary: interp.summary,
@@ -10590,10 +10470,8 @@ app.get("/api/map/data", asyncRoute(async (req, res) => {
     rankedBy: assembly.rankedBy,
     insufficient: assembly.insufficient,
     message: assembly.message,
-    openCount: cfState !== "ok" ? null : lifecycle.open.length,
-    awardedCount: cfState !== "ok" ? null : lifecycle.awarded.length,
-    excludedExpired: cfState !== "ok" ? null : lifecycle.closed.length,
-    awardedValue: cfState !== "ok" ? null : sumAwardedValue(lifecycle.awarded),
+    openCount:available?open.length:null, awardedCount:available?awards.length:null,
+    excludedExpired:lifecycle.closed.length,awardedValue:available?awards.reduce((s,x)=>s+(x.amount||0),0):null,
     districts, totalDistricts: districts.length,
     demandSource: interp.demandBasis, hasDemand: demandPoints.some(p => (p.value ?? 0) > 0),
   });
@@ -11350,746 +11228,15 @@ function matchSicFilter(q: string): { sics: string[]; label: string } | null {
 
 app.get("/atlas", asyncRoute(async (req, res) => {
   const authCtx = getAuthUser(req);
-  const q = String(req.query.q || "").trim();
+  const q = String(req.query.q || "").trim().slice(0,180);
+  res.set("Cache-Control","private, no-store");
   res.type("html").send(atlasPage(q, authCtx));
 }));
 
 app.get("/map", (_req, res) => res.redirect(301, "/atlas"));
 
 function atlasPage(defaultQuery: string, authCtx?: { email: string; tier: UserTier } | null): string {
-  const q = escapeHtml(defaultQuery);
-  const centroidsJson = JSON.stringify(DISTRICT_CENTROIDS);
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Atlas — UK Geo Intelligence — AtlasRevenue</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin=""/>
-<style>
-${pageShellCss()}
-/* ── Atlas-specific styles ── */
-.atl-hero{background:var(--hero-2);border-bottom:1px solid rgba(236,230,214,.1);padding:52px 0 44px}
-.atl-hero-inner{padding:0 32px;max-width:1200px;margin:0 auto}
-.atl-hero-eyebrow{font-family:var(--mono);font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--brand);margin-bottom:14px;display:flex;align-items:center;gap:10px}
-.atl-live-dot{width:6px;height:6px;border-radius:50%;background:var(--brand);animation:atl-blink 2.5s ease infinite;flex-shrink:0}
-@keyframes atl-blink{0%,100%{opacity:1}50%{opacity:.25}}
-@keyframes atl-spin{to{transform:rotate(360deg)}}
-.atl-hero h1{font-family:var(--serif);font-size:36px;font-weight:500;letter-spacing:-.025em;line-height:1.1;color:#ECE6D6;margin-bottom:12px;max-width:640px}
-.atl-hero-sub{font-size:15px;color:rgba(236,230,214,.55);max-width:540px;line-height:1.6;margin-bottom:32px}
-.atl-search-row{display:flex;gap:0;max-width:600px}
-.atl-search-row input{flex:1;background:rgba(255,255,255,.06);border:1px solid rgba(236,230,214,.15);border-right:none;color:#ECE6D6;font-family:var(--sans);font-size:14px;padding:13px 18px;outline:none;transition:border-color .15s;min-width:0}
-.atl-search-row input::placeholder{color:rgba(236,230,214,.3)}
-.atl-search-row input:focus{border-color:rgba(180,146,78,.6)}
-.atl-search-btn{background:var(--brand);color:#fff;border:none;font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.1em;padding:13px 24px;cursor:pointer;text-transform:uppercase;transition:opacity .15s;flex-shrink:0;white-space:nowrap}
-.atl-search-btn:hover{opacity:.88}
-.atl-pills-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:14px}
-.atl-pill{background:rgba(255,255,255,.05);border:1px solid rgba(236,230,214,.12);color:rgba(236,230,214,.5);font-family:var(--mono);font-size:10px;letter-spacing:.04em;padding:5px 12px;cursor:pointer;transition:all .15s;border-radius:2px}
-.atl-pill:hover{border-color:rgba(180,146,78,.5);color:rgba(236,230,214,.9);background:rgba(180,146,78,.08)}
-.atl-hero-stats{display:flex;gap:1px;background:rgba(236,230,214,.08);border:1px solid rgba(236,230,214,.08);width:fit-content;margin-top:36px}
-.atl-hstat{padding:12px 22px;background:rgba(255,255,255,.03)}
-.atl-hstat-val{display:block;font-family:var(--serif);font-size:22px;font-weight:500;color:#ECE6D6;letter-spacing:-.01em;line-height:1.1}
-.atl-hstat-lbl{display:block;font-family:var(--mono);font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:rgba(236,230,214,.3);margin-top:4px}
-
-/* ── Search modes + interpretation + source states ── */
-.atl-modes{display:flex;gap:6px;margin:16px 0 0;flex-wrap:wrap}
-.atl-mode{background:rgba(255,255,255,.05);border:1px solid rgba(236,230,214,.15);color:rgba(236,230,214,.55);font-family:var(--mono);font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:8px 16px;cursor:pointer;transition:all .15s;user-select:none}
-.atl-mode.on{background:rgba(180,146,78,.18);border-color:var(--brand);color:#ECE6D6}
-.atl-mode:hover{border-color:rgba(180,146,78,.6);color:#ECE6D6}
-.atl-interp{display:none;background:var(--surface-2);border:1px solid var(--border-2);border-left:3px solid var(--brand);padding:12px 16px;margin-bottom:14px;font-size:13px;color:var(--text-mid);line-height:1.55}
-.atl-interp b{color:var(--text)}
-.atl-src-strip{display:none;gap:14px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
-.atl-src{display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:9.5px;letter-spacing:.04em;color:var(--muted);background:var(--surface);border:1px solid var(--border);padding:5px 10px}
-.atl-src-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0}
-.atl-grade{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:2px;font-family:var(--mono);font-size:9px;font-weight:700;color:#fff;flex-shrink:0;line-height:1}
-.atl-insuff{display:none;background:var(--surface);border:1px solid var(--border-2);border-left:3px solid #9b2d20;padding:18px 20px;margin-bottom:14px;font-size:13.5px;color:var(--text-mid);line-height:1.6}
-
-/* ── Map + sidebar block ── */
-.atl-map-section{padding:40px 0;background:var(--base)}
-.atl-map-inner{padding:0 32px;max-width:1200px;margin:0 auto}
-.atl-section-hd{margin-bottom:20px;display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:10px}
-.atl-section-label{font-family:var(--mono);font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--brand)}
-.atl-section-title{font-family:var(--serif);font-size:22px;font-weight:500;color:var(--text);letter-spacing:-.01em;margin-top:4px}
-.atl-layers-tog{display:flex;gap:6px}
-.atl-layer{background:var(--surface);border:1px solid var(--border-2);color:var(--muted);font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;padding:6px 12px;cursor:pointer;transition:all .15s;user-select:none}
-.atl-layer.on{background:var(--brand-dim);border-color:var(--brand);color:var(--brand)}
-.atl-layer:hover{border-color:var(--brand);color:var(--brand)}
-.atl-map-grid{display:grid;grid-template-columns:1fr 300px;gap:0;border:1px solid var(--border-2);background:var(--surface)}
-#atlas-map{height:520px;position:relative;z-index:0}
-.atl-loader{position:absolute;inset:0;background:rgba(251,249,243,.82);display:flex;align-items:center;justify-content:center;z-index:500;pointer-events:none;transition:opacity .35s;backdrop-filter:blur(2px)}
-.atl-loader.gone{opacity:0;pointer-events:none;visibility:hidden}
-.atl-spinner{width:16px;height:16px;border:2px solid rgba(180,146,78,.2);border-top-color:var(--brand);border-radius:50%;animation:atl-spin .7s linear infinite;margin-right:10px;flex-shrink:0}
-.atl-loader-txt{font-family:var(--mono);font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted)}
-.atl-side{background:var(--surface);border-left:1px solid var(--border-2);display:flex;flex-direction:column;overflow:hidden}
-.atl-side-top{padding:16px 18px 14px;border-bottom:1px solid var(--border-2);flex-shrink:0}
-.atl-side-eyebrow{font-family:var(--mono);font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);margin-bottom:5px}
-.atl-side-q{font-family:var(--serif);font-size:15px;font-weight:500;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:1.4em}
-.atl-kpis{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--border-2);border-bottom:1px solid var(--border-2);flex-shrink:0}
-.atl-kpi{background:var(--surface);padding:10px 14px}
-.atl-kpi-val{font-family:var(--serif);font-size:20px;font-weight:500;color:var(--text);letter-spacing:-.02em;line-height:1}
-.atl-kpi-lbl{font-family:var(--mono);font-size:8.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin-top:3px}
-.atl-legend{display:flex;gap:14px;padding:10px 16px;border-bottom:1px solid var(--border);flex-shrink:0;align-items:center;flex-wrap:wrap}
-.atl-legend-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
-.atl-legend-lbl{font-family:var(--mono);font-size:9px;color:var(--muted);letter-spacing:.04em}
-.atl-rank-hd{padding:10px 16px 8px;font-family:var(--mono);font-size:9px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--border);flex-shrink:0}
-.atl-rank-list{flex:1;overflow-y:auto;max-height:280px}
-.atl-rank-list::-webkit-scrollbar{width:3px}
-.atl-rank-list::-webkit-scrollbar-thumb{background:var(--border-2)}
-.atl-rank-row{padding:8px 16px;border-bottom:1px solid var(--border);cursor:pointer;transition:background .1s;display:grid;grid-template-columns:20px 1fr 54px 28px;align-items:center;gap:6px}
-.atl-rank-row:hover{background:var(--surface-2)}
-.atl-rank-row.hi{background:var(--brand-dim);border-left:2px solid var(--brand)}
-.atl-rk-n{font-family:var(--mono);font-size:9px;color:var(--muted);text-align:right}
-.atl-rk-name{font-family:var(--sans);font-size:11px;color:var(--text-mid);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}
-.atl-rk-bar{height:2px;background:var(--border-2);border-radius:1px;overflow:hidden}
-.atl-rk-bar-f{height:100%;border-radius:1px;transition:width .5s}
-.atl-rk-ct{font-family:var(--mono);font-size:9px;color:var(--muted);text-align:right}
-.atl-empty{padding:32px 18px;text-align:center;font-family:var(--mono);font-size:10px;color:var(--muted);line-height:2}
-
-/* Leaflet overrides to match light theme */
-.leaflet-container{background:#d4cfc5!important}
-.leaflet-control-attribution{background:rgba(255,255,255,.7)!important;color:rgba(0,0,0,.35)!important;font-size:8px!important}
-.leaflet-control-zoom a{background:#fff!important;color:var(--text)!important;border-color:var(--border-2)!important}
-.leaflet-control-zoom a:hover{background:var(--surface-2)!important}
-.leaflet-popup-content-wrapper{background:var(--surface);border:1px solid var(--border-2);border-radius:2px;box-shadow:0 8px 32px rgba(0,0,0,.12);padding:0}
-.leaflet-popup-content{color:var(--text);font-family:var(--sans);font-size:12px;margin:0;line-height:1.5}
-.leaflet-popup-tip-container{display:none}
-.leaflet-popup-close-button{color:var(--muted)!important;top:8px!important;right:10px!important}
-
-/* ── Hotspots grid ── */
-.atl-hotspots{padding:0 0 48px}
-.atl-hs-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border-2);border:1px solid var(--border-2)}
-.atl-hs-card{background:var(--surface);padding:18px 20px;transition:background .15s;cursor:pointer}
-.atl-hs-card:hover{background:var(--surface-2)}
-.atl-hs-rank{font-family:var(--mono);font-size:9px;letter-spacing:.12em;color:var(--muted);margin-bottom:6px}
-.atl-hs-name{font-family:var(--serif);font-size:17px;font-weight:500;color:var(--text);margin-bottom:6px;letter-spacing:-.01em}
-.atl-hs-bar-wrap{height:3px;background:var(--border-2);margin-bottom:10px;border-radius:1px;overflow:hidden}
-.atl-hs-bar{height:100%;border-radius:1px;transition:width .6s}
-.atl-hs-meta{display:flex;gap:16px;flex-wrap:wrap}
-.atl-hs-stat{font-family:var(--mono);font-size:10px;color:var(--muted)}
-.atl-hs-stat b{color:var(--text-mid);font-weight:600}
-.atl-hs-empty{background:var(--surface);padding:40px;text-align:center;grid-column:1/-1;font-family:var(--mono);font-size:11px;color:var(--muted);line-height:2}
-
-/* ── Feature blocks ── */
-.atl-features{padding:56px 0;background:var(--surface-2);border-top:1px solid var(--border-2);border-bottom:1px solid var(--border-2)}
-.atl-feat-inner{padding:0 32px;max-width:1200px;margin:0 auto}
-.atl-feat-hd{text-align:center;margin-bottom:40px}
-.atl-feat-hd h2{font-family:var(--serif);font-size:28px;font-weight:500;letter-spacing:-.02em;color:var(--text);margin-bottom:8px}
-.atl-feat-hd p{color:var(--muted);font-size:14px;max-width:42em;margin:0 auto}
-.atl-feat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border-2);border:1px solid var(--border-2)}
-.atl-feat-card{background:var(--surface);padding:28px 24px}
-.atl-feat-icon{font-size:22px;margin-bottom:14px}
-.atl-feat-title{font-family:var(--sans);font-size:14px;font-weight:700;letter-spacing:-.01em;color:var(--text);margin-bottom:8px}
-.atl-feat-desc{font-size:13px;color:var(--muted);line-height:1.65}
-
-/* ── Scan CTA strip ── */
-.atl-cta-strip{padding:48px 0;background:var(--hero-2)}
-.atl-cta-inner{padding:0 32px;max-width:1200px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:32px;flex-wrap:wrap}
-.atl-cta-copy h2{font-family:var(--serif);font-size:24px;font-weight:500;color:#ECE6D6;margin-bottom:8px;letter-spacing:-.01em}
-.atl-cta-copy p{font-size:14px;color:rgba(236,230,214,.5);max-width:40em;line-height:1.6}
-.atl-cta-btn{display:inline-flex;align-items:center;gap:10px;background:var(--brand);color:#fff;font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:14px 28px;text-decoration:none;flex-shrink:0;transition:opacity .15s}
-.atl-cta-btn:hover{opacity:.88}
-
-@media(max-width:960px){
-  .atl-map-grid{grid-template-columns:1fr}
-  .atl-side{border-left:none;border-top:1px solid var(--border-2)}
-  #atlas-map{height:400px}
-  .atl-hs-grid{grid-template-columns:repeat(2,1fr)}
-  .atl-feat-grid{grid-template-columns:1fr 1fr}
-}
-@media(max-width:640px){
-  .atl-hero{padding:36px 0 32px}
-  .atl-hero h1{font-size:26px}
-  .atl-search-row{flex-direction:column}
-  .atl-search-row input{border-right:1px solid rgba(236,230,214,.15);border-bottom:none}
-  .atl-search-btn{padding:12px 20px}
-  .atl-hs-grid,.atl-feat-grid{grid-template-columns:1fr}
-  .atl-map-inner,.atl-feat-inner,.atl-hero-inner,.atl-cta-inner{padding-left:16px;padding-right:16px}
-  .atl-hero-stats{flex-wrap:wrap;width:100%}
-  .atl-hstat{flex:1 1 40%}
-  .atl-cta-inner{flex-direction:column;align-items:flex-start}
-}
-</style>
-</head>
-<body>
-${pageShellHeader(null, authCtx)}
-
-<!-- Hero -->
-<section class="atl-hero">
-  <div class="atl-hero-inner">
-    <div class="atl-hero-eyebrow"><span class="atl-live-dot"></span>Live Geo Intelligence</div>
-    <h1>Where is the UK buying<br>what you sell?</h1>
-    <p class="atl-hero-sub">Search any product or service to map real UK demand — vehicle density, new-build activity, business formation and live public contracts — across England, Scotland, Wales &amp; Northern Ireland.</p>
-    <div class="atl-search-row">
-      <input id="atl-q" type="text" value="${q}" placeholder="e.g. roofing, social care, IT services, waste management…" autocomplete="off">
-      <button class="atl-search-btn" id="atl-go">Map demand</button>
-    </div>
-    <div class="atl-modes" role="tablist" aria-label="Search mode">
-      <span class="atl-mode on" data-mode="buyers" role="tab" aria-selected="true">Find buyers</span>
-      <span class="atl-mode" data-mode="demand" role="tab" aria-selected="false">Emerging demand</span>
-      <span class="atl-mode" data-mode="competitors" role="tab" aria-selected="false">Competition</span>
-    </div>
-    <div class="atl-pills-row">
-      <span class="atl-pill" data-q="roofing">Roofing</span>
-      <span class="atl-pill" data-q="electric cars">Electric cars</span>
-      <span class="atl-pill" data-q="perfumes">Perfumes</span>
-      <span class="atl-pill" data-q="coffee">Coffee</span>
-      <span class="atl-pill" data-q="solar panels">Solar panels</span>
-      <span class="atl-pill" data-q="IT services">IT services</span>
-      <span class="atl-pill" data-q="accountants">Accountants</span>
-      <span class="atl-pill" data-q="social care">Social care</span>
-      <span class="atl-pill" data-q="cleaning">Cleaning</span>
-      <span class="atl-pill" data-q="highways">Highways</span>
-    </div>
-    <div class="atl-hero-stats">
-      <div class="atl-hstat"><span class="atl-hstat-val">350+</span><span class="atl-hstat-lbl">Districts indexed</span></div>
-      <div class="atl-hstat"><span class="atl-hstat-val">${DATA_SOURCES.length}</span><span class="atl-hstat-lbl">Live data sources</span></div>
-      <div class="atl-hstat"><span class="atl-hstat-val">Live</span><span class="atl-hstat-lbl">Contracts Finder</span></div>
-      <div class="atl-hstat"><span class="atl-hstat-val">Free</span><span class="atl-hstat-lbl">No account needed</span></div>
-    </div>
-  </div>
-</section>
-
-<!-- Map + sidebar -->
-<section class="atl-map-section">
-  <div class="atl-map-inner">
-    <div class="atl-section-hd">
-      <div>
-        <div class="atl-section-label">Demand map</div>
-        <div class="atl-section-title" id="atl-section-title">Search a product or service to map UK demand</div>
-      </div>
-      <div class="atl-layers-tog">
-        <span class="atl-layer on" data-layer="procurement_open">Open contracts</span>
-        <span class="atl-layer on" data-layer="procurement_awarded">Awarded</span>
-        <span class="atl-layer on" data-layer="planning">Planning</span>
-        <span class="atl-layer on" data-layer="demand">Market demand</span>
-      </div>
-    </div>
-    <div class="atl-interp" id="atl-interp"></div>
-    <div class="atl-src-strip" id="atl-src-strip"></div>
-    <div class="atl-insuff" id="atl-insuff"></div>
-    <div class="atl-map-grid">
-      <div id="atlas-map" style="position:relative">
-        <div class="atl-loader" id="atl-ldr">
-          <div class="atl-spinner"></div>
-          <span class="atl-loader-txt">Scanning procurement records…</span>
-        </div>
-        <div id="atl-map-empty" style="display:none;position:absolute;inset:0;z-index:400;background:rgba(0,0,0,.55);align-items:center;justify-content:center;flex-direction:column;gap:12px;pointer-events:none">
-          <div style="font-family:var(--mono);font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--brand)">No demand data found</div>
-          <div style="font-size:14px;color:#C5C9BC;max-width:300px;text-align:center;line-height:1.5">Try a different keyword or broaden your search.</div>
-        </div>
-      </div>
-      <div class="atl-side">
-        <div class="atl-side-top">
-          <div class="atl-side-eyebrow">Demand profile</div>
-          <div class="atl-side-q" id="atl-side-q">Enter a keyword to begin</div>
-        </div>
-        <div class="atl-kpis">
-          <div class="atl-kpi"><div class="atl-kpi-val" id="kpi-z">—</div><div class="atl-kpi-lbl" id="kpi-z-l">Areas</div></div>
-          <div class="atl-kpi"><div class="atl-kpi-val" id="kpi-c">—</div><div class="atl-kpi-lbl" id="kpi-c-l">Demand</div></div>
-          <div class="atl-kpi"><div class="atl-kpi-val" id="kpi-p">—</div><div class="atl-kpi-lbl" id="kpi-p-l">Contracts</div></div>
-          <div class="atl-kpi"><div class="atl-kpi-val" id="kpi-v">—</div><div class="atl-kpi-lbl" id="kpi-v-l">Est. value</div></div>
-        </div>
-        <div class="atl-legend" id="atl-legend">
-          <span class="atl-legend-lbl">Run a search to see the evidence legend</span>
-        </div>
-        <div class="atl-rank-hd" id="atl-rank-hd">Ranked areas</div>
-        <div class="atl-rank-list" id="atl-ranks">
-          <div class="atl-empty">Search a keyword above<br>to see ranked districts</div>
-        </div>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- Hotspots grid (populated by JS) -->
-<section class="atl-map-section atl-hotspots">
-  <div class="atl-map-inner">
-    <div class="atl-section-hd">
-      <div>
-        <div class="atl-section-label">Top demand zones</div>
-        <div class="atl-section-title">Highest-activity districts</div>
-      </div>
-    </div>
-    <div class="atl-hs-grid" id="atl-hs-grid">
-      <div class="atl-hs-empty">Search a keyword above to reveal the top-demand districts for your service.</div>
-    </div>
-  </div>
-</section>
-
-<!-- Market Intelligence signals (shown when a search is run) -->
-<section class="atl-map-section" id="atl-signals-section" style="display:none">
-  <div class="atl-map-inner">
-    <div class="atl-section-hd">
-      <div>
-        <div class="atl-section-label">Sector Intelligence</div>
-        <div class="atl-section-title" id="atl-sig-title">Market signals for this sector</div>
-      </div>
-      <div style="font-family:var(--mono);font-size:10px;color:var(--muted);letter-spacing:.04em">From DVLA · Land Registry · Companies House · ONS · UKRI</div>
-    </div>
-    <div id="atl-sig-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px"></div>
-  </div>
-</section>
-
-<!-- Named leads — the WHO behind the WHERE (shown when a search returns companies) -->
-<section class="atl-map-section" id="atl-leads-section" style="display:none">
-  <div class="atl-map-inner">
-    <div class="atl-section-hd">
-      <div>
-        <div class="atl-section-label" id="atl-leads-label">Named businesses</div>
-        <div class="atl-section-title" id="atl-leads-title">Newly registered businesses</div>
-      </div>
-      <div id="atl-leads-meta" style="font-family:var(--mono);font-size:10px;color:var(--muted);letter-spacing:.04em">Companies House · live register</div>
-    </div>
-    <p id="atl-leads-note" style="font-size:13px;color:var(--muted);max-width:68ch;margin:-6px 0 18px;line-height:1.6">Recently incorporated UK companies. Each links to its Companies House record.</p>
-    <div id="atl-leads-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px"></div>
-    <div id="atl-leads-foot" style="margin-top:18px"></div>
-  </div>
-</section>
-
-<!-- Feature blocks -->
-<section class="atl-features">
-  <div class="atl-feat-inner">
-    <div class="atl-feat-hd">
-      <div style="font-family:var(--mono);font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--brand);margin-bottom:10px">How Atlas works</div>
-      <h2>Intelligence layered onto geography</h2>
-      <p>Atlas combines live market data (DVLA, Land Registry, Companies House, ONS) with procurement signals to show you where demand is concentrated — public sector and wider economy.</p>
-    </div>
-    <div class="atl-feat-grid">
-      <div class="atl-feat-card">
-        <div class="atl-feat-icon">📡</div>
-        <div class="atl-feat-title">Live contract data</div>
-        <p class="atl-feat-desc">Every search pulls Contracts Finder live (briefly cached for speed), splits open opportunities from awarded history, and excludes expired notices — mapped to the issuing organisation's district.</p>
-      </div>
-      <div class="atl-feat-card">
-        <div class="atl-feat-icon">📍</div>
-        <div class="atl-feat-title">District-level demand</div>
-        <p class="atl-feat-desc">Buyer organisation names are matched to 350+ UK local authority districts. Each bubble on the map represents real procurement activity, sized by volume.</p>
-      </div>
-      <div class="atl-feat-card">
-        <div class="atl-feat-icon">🎯</div>
-        <div class="atl-feat-title">From map to scan</div>
-        <p class="atl-feat-desc">Spot a high-demand district? Click the dot, then run a full intelligence scan for your company — 10 sections of buyer analysis, bid readiness score, and a 30-day action plan.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<!-- Scan CTA -->
-<section class="atl-cta-strip">
-  <div class="atl-cta-inner">
-    <div class="atl-cta-copy">
-      <h2>Turn a demand signal into a win strategy</h2>
-      <p>Once you've spotted where demand is concentrated, run a full AtlasRevenue scan — we'll build a buyer watchlist, evidence grade, and 30-day activation plan around your company profile.</p>
-    </div>
-    <a href="/scan" class="atl-cta-btn">Run your scan &rarr;</a>
-  </div>
-</section>
-
-${pageShellFoot()}
-
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-<script>
-(function(){
-var C=${centroidsJson};
-var lyr={procurement_open:true,procurement_awarded:true,planning:true,demand:true};
-var MODE='buyers';
-var seq=0;var ctls=[];
-var mkrs=[];
-var cur=null;
-
-var RANK_PREF={
-  buyers:['procurement_open','demand','planning','procurement_awarded'],
-  demand:['demand','planning','procurement_open','procurement_awarded'],
-  competitors:['demand','procurement_awarded','procurement_open','planning']
-};
-var GRADE_CLR={A:'#1d6b4f',B:'#2563eb',C:'#b45309',D:'#6b7280',E:'#9b2d20'};
-var GRADE_TXT={A:'Verified open purchasing',B:'Explicit future requirement',C:'Commercial trigger',D:'Market context',E:'Weak evidence'};
-var STATE_CLR={ok:'#2F8A52',empty:'#9aa0a6',failed:'#c0392b',stale:'#d97706',cached:'#d97706'};
-
-var map=L.map('atlas-map',{center:[54.2,-2.5],zoom:5,zoomControl:true,attributionControl:true});
-L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{
-  attribution:'&copy;<a href="https://carto.com/">CARTO</a> &copy;<a href="https://openstreetmap.org/copyright">OSM</a>',
-  subdomains:'abcd',maxZoom:14,minZoom:4
-}).addTo(map);
-
-function fv(v){if(!v||v===0)return'—';if(v>=1e9)return'£'+(v/1e9).toFixed(1)+'B';if(v>=1e6)return'£'+(v/1e6).toFixed(1)+'M';if(v>=1e3)return'£'+(v/1e3).toFixed(0)+'K';return'£'+Math.round(v)}
-function dn(n){return n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(0)+'k':String(n);}
-function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
-function rad(ratio){return Math.max(6,Math.min(44,7+ratio*42));}
-function clearMkrs(){mkrs.forEach(function(m){map.removeLayer(m)});mkrs=[];}
-
-function layerByKey(d,k){return (d.layers||[]).filter(function(l){return l.key===k;})[0]||null;}
-function mVal(p,k){var m=p.metrics&&p.metrics[k];return (m&&m.status==='observed'&&m.value!=null)?m.value:null;}
-function hasLayerData(d,k){return (d.places||[]).some(function(p){return (mVal(p,k)||0)>0;});}
-function effRank(d){
-  var pref=RANK_PREF[d.mode]||RANK_PREF.buyers;
-  for(var i=0;i<pref.length;i++){
-    var k=pref[i];
-    if(!lyr[k])continue;
-    var L=layerByKey(d,k);
-    if(L&&L.state!=='failed'&&hasLayerData(d,k))return k;
-  }
-  return null;
-}
-function gradeChip(g){return '<span class="atl-grade" style="background:'+(GRADE_CLR[g]||'#6b7280')+'" title="'+esc(GRADE_TXT[g]||g)+'">'+g+'</span>';}
-function sortedPlaces(d,rk){
-  var ps=(d.places||[]).slice();
-  ps.sort(function(a,b){
-    var av=mVal(a,rk);var bv=mVal(b,rk);
-    var am=a.metrics&&a.metrics[rk];var bm=b.metrics&&b.metrics[rk];
-    var ak=av!=null?av:(am&&am.status==='zero'?0:-1);
-    var bk=bv!=null?bv:(bm&&bm.status==='zero'?0:-1);
-    return bk-ak;
-  });
-  return ps;
-}
-
-function renderInterp(d){
-  var el=document.getElementById('atl-interp');
-  if(!el)return;
-  if(!d||!d.interpretation){el.style.display='none';return;}
-  el.style.display='block';
-  el.innerHTML='<b>'+esc(d.interpretation.summary)+'</b> <span style="color:var(--muted)">Wrong read? Switch mode above and search again.</span>';
-}
-
-function stateTxt(l){
-  if(l.state==='failed'&&l.warming)return 'still fetching — search again in ~30s';
-  if(l.warming)return 'partial — more arriving, search again shortly';
-  if(l.state==='failed')return 'unavailable';
-  if(l.state==='cached')return 'cached fallback';
-  if(l.state==='empty')return 'no matches';
-  if(l.state==='stale')return 'as of '+(l.asOf?new Date(l.asOf).toLocaleDateString('en-GB',{month:'short',year:'numeric'}):'?')+' (stale)';
-  if(l.period==='live')return 'live';
-  if(l.asOf)return 'as of '+new Date(l.asOf).toLocaleDateString('en-GB',{month:'short',year:'numeric'});
-  return 'ok';
-}
-function renderSources(d){
-  var el=document.getElementById('atl-src-strip');
-  if(!el)return;
-  if(!d||!d.layers||!d.layers.length){el.style.display='none';return;}
-  el.style.display='flex';
-  el.innerHTML=d.layers.map(function(l){
-    return '<span class="atl-src" title="'+esc(l.note||'')+'">'
-      +'<span class="atl-src-dot" style="background:'+(STATE_CLR[l.state]||'#9aa0a6')+'"></span>'
-      +esc(l.label)+' · '+esc(l.source)+' · '+esc(stateTxt(l))
-      +(l.state!=='failed'&&l.state!=='empty'?' '+gradeChip(l.grade):'')
-      +'</span>';
-  }).join('');
-}
-
-function renderInsufficient(d){
-  var el=document.getElementById('atl-insuff');
-  if(!el)return;
-  if(d&&d.insufficient&&d.message){el.style.display='block';el.innerHTML=esc(d.message);}
-  else{el.style.display='none';}
-}
-
-function popupHtml(d,p){
-  var html='<div style="padding:14px 16px 12px"><div style="font-family:var(--serif);font-size:14px;color:var(--text);margin-bottom:4px">'+esc(p.name)+'</div>'
-    +'<div style="font-family:var(--mono);font-size:8.5px;letter-spacing:.06em;color:var(--muted);margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--border-2)">'
-    +(p.geo==='buyer_name_inferred'?'placed by buyer name — HQ may differ from delivery site':p.geo==='registered_address'?'registered addresses — trading location may differ':'area-level data')+'</div>';
-  (d.layers||[]).forEach(function(l){
-    if(!lyr[l.key])return;
-    var m=p.metrics&&p.metrics[l.key];
-    if(!m)return;
-    var valTxt;
-    if(m.status==='zero')valTxt='0 '+esc(l.unit)+' (genuine zero in period)';
-    else if(m.status==='unknown')valTxt='not held for this area';
-    else valTxt=esc(m.detail||((m.value||0).toLocaleString()+' '+l.unit));
-    html+='<div style="display:flex;justify-content:space-between;align-items:baseline;padding:3px 0;gap:12px">'
-      +'<span style="color:var(--muted);font-size:11px;white-space:nowrap">'+gradeChip(l.grade)+' '+esc(l.label)+'</span>'
-      +'<span style="color:var(--text);font-weight:600;font-size:11.5px;text-align:right">'+valTxt+'</span></div>';
-  });
-  html+='<div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--border)"><a href="/scan" style="font-family:var(--mono);font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--brand)">→ Scan this opportunity</a></div></div>';
-  return html;
-}
-
-function render(d,rk){
-  clearMkrs();
-  var ov=document.getElementById('atl-map-empty');
-  if(!d||!rk){if(ov&&d&&!d.insufficient)ov.style.display='flex';if(d&&d.insufficient&&ov)ov.style.display='none';return;}
-  if(ov)ov.style.display='none';
-  var ps=sortedPlaces(d,rk).filter(function(p){return (mVal(p,rk)||0)>0;});
-  if(!ps.length){if(ov)ov.style.display='flex';return;}
-  var max=mVal(ps[0],rk)||1;
-  ps.forEach(function(p){
-    var ll=(p.lat!=null&&p.lon!=null)?[p.lat,p.lon]:C[p.name];
-    if(!ll)return;
-    var ratio=(mVal(p,rk)||0)/max;
-    var color=GRADE_CLR[p.grade]||'#6b7280';
-    var r=rad(ratio);
-    var halo=L.circleMarker(ll,{radius:r+10,fillColor:color,color:color,weight:0,fillOpacity:0.08,interactive:false}).addTo(map);
-    mkrs.push(halo);
-    var mk=L.circleMarker(ll,{radius:r,fillColor:color,color:color,weight:1.5,opacity:0.85,fillOpacity:0.45}).addTo(map);
-    mkrs.push(mk);
-    mk.bindPopup(popupHtml(d,p),{maxWidth:280});
-    mk.on('click',function(){hilite(p.name);});
-  });
-}
-
-function renderRanks(d,rk){
-  var el=document.getElementById('atl-ranks');
-  var hd=document.getElementById('atl-rank-hd');
-  if(!d||!rk){el.innerHTML='<div class="atl-empty">'+esc((d&&d.message)||'No matches found. Try a broader keyword.')+'</div>';if(hd)hd.textContent='Ranked areas';return;}
-  var L=layerByKey(d,rk);
-  if(hd)hd.textContent='Ranked by '+(L?L.label.toLowerCase()+' ('+L.unit+')':'evidence');
-  var ps=sortedPlaces(d,rk);
-  var max=mVal(ps[0],rk)||1;
-  var html='';
-  ps.slice(0,40).forEach(function(p,i){
-    var v=mVal(p,rk);
-    var m=p.metrics&&p.metrics[rk];
-    var isZero=m&&m.status==='zero';
-    if(v==null&&!isZero)return;
-    var pct=v!=null?Math.round(v/max*100):0;
-    html+='<div class="atl-rank-row" data-n="'+esc(p.name)+'" style="cursor:pointer'+(isZero?';opacity:.55':'')+'">'+
-      '<span class="atl-rk-n">'+(i+1)+'</span>'+
-      '<span class="atl-rk-name">'+gradeChip(p.grade)+' '+esc(p.name)+'</span>'+
-      '<div class="atl-rk-bar"><div class="atl-rk-bar-f" style="width:'+pct+'%;background:'+(GRADE_CLR[p.grade]||'#6b7280')+'"></div></div>'+
-      '<span class="atl-rk-ct">'+(v!=null?dn(v):'0')+'</span>'+
-    '</div>';
-  });
-  el.innerHTML=html||'<div class="atl-empty">No ranked evidence for the visible layers.</div>';
-}
-
-function renderHotspots(d,rk){
-  var grid=document.getElementById('atl-hs-grid');
-  if(!d||!rk){
-    grid.innerHTML='<div class="atl-hs-empty">'+esc((d&&d.message)||'No demand evidence found for this keyword. Try: roofing · social care · IT · highways · cleaning')+'</div>';
-    return;
-  }
-  var L=layerByKey(d,rk);
-  var ps=sortedPlaces(d,rk).filter(function(p){return (mVal(p,rk)||0)>0;}).slice(0,6);
-  if(!ps.length){grid.innerHTML='<div class="atl-hs-empty">No areas with observed evidence in the visible layers.</div>';return;}
-  var max=mVal(ps[0],rk)||1;
-  var html='';
-  ps.forEach(function(p,i){
-    var v=mVal(p,rk)||0;
-    var pct=Math.round(v/max*100);
-    var stats='';
-    (d.layers||[]).forEach(function(l){
-      var m=p.metrics&&p.metrics[l.key];
-      if(!m||m.status!=='observed'||!m.value)return;
-      stats+='<div class="atl-hs-stat"><b>'+dn(m.value)+'</b> '+esc(l.unit)+'</div>';
-    });
-    html+='<div class="atl-hs-card" data-n="'+esc(p.name)+'" style="cursor:pointer">'+
-      '<div class="atl-hs-rank">#'+(i+1)+' by '+esc(L?L.unit:'evidence')+' '+gradeChip(p.grade)+'</div>'+
-      '<div class="atl-hs-name">'+esc(p.name)+'</div>'+
-      '<div class="atl-hs-bar-wrap"><div class="atl-hs-bar" style="width:'+pct+'%;background:'+(GRADE_CLR[p.grade]||'#6b7280')+'"></div></div>'+
-      '<div class="atl-hs-meta">'+stats+'</div>'+
-    '</div>';
-  });
-  grid.innerHTML=html;
-}
-
-function renderKpis(d,rk){
-  function set(id,val){var e=document.getElementById(id);if(e)e.textContent=val;}
-  function lbl(id,val){var e=document.getElementById(id);if(e)e.textContent=val;}
-  if(!d){['kpi-z','kpi-c','kpi-p','kpi-v'].forEach(function(id){set(id,'—');});return;}
-  var L=rk?layerByKey(d,rk):null;
-  var ps=rk?sortedPlaces(d,rk).filter(function(p){return (mVal(p,rk)||0)>0;}):[];
-  var total=ps.reduce(function(s,p){return s+(mVal(p,rk)||0);},0);
-  set('kpi-z',ps.length||'—');lbl('kpi-z-l',L?'Areas with '+L.unit:'Areas with evidence');
-  set('kpi-c',rk?dn(total):'—');lbl('kpi-c-l',L?L.unit:'Ranked signal');
-  set('kpi-p',d.openCount!=null?String(d.openCount):'—');lbl('kpi-p-l','Open notices (live)');
-  set('kpi-v',d.awardedValue?fv(d.awardedValue):'—');lbl('kpi-v-l','Awarded value (recent)');
-}
-
-function renderLegend(d,rk){
-  var el=document.getElementById('atl-legend');
-  if(!el)return;
-  if(!d||!rk){el.innerHTML='<span class="atl-legend-lbl">Run a search to see the evidence legend</span>';return;}
-  var L=layerByKey(d,rk);
-  var grades={};
-  (d.places||[]).forEach(function(p){grades[p.grade]=true;});
-  var html='';
-  ['A','B','C','D','E'].forEach(function(g){
-    if(grades[g])html+=gradeChip(g)+'<span class="atl-legend-lbl">'+esc(GRADE_TXT[g])+'</span>';
-  });
-  html+='<span class="atl-legend-lbl" style="margin-left:auto">circle size = '+esc(L?L.unit:'signal')+'</span>';
-  el.innerHTML=html;
-}
-
-function renderAll(){
-  if(!cur)return;
-  var rk=effRank(cur);
-  renderInterp(cur);
-  renderSources(cur);
-  renderInsufficient(cur);
-  render(cur,rk);
-  renderRanks(cur,rk);
-  renderHotspots(cur,rk);
-  renderKpis(cur,rk);
-  renderLegend(cur,rk);
-}
-
-function hilite(name){
-  document.querySelectorAll('.atl-rank-row').forEach(function(r){r.classList.remove('hi');});
-  var row=document.querySelector('.atl-rank-row[data-n="'+name.replace(/"/g,'')+'"]');
-  if(row){row.classList.add('hi');row.scrollIntoView({block:'nearest',behavior:'smooth'});}
-}
-
-window.fd=function(name){
-  var ll=C[name];
-  if(!ll&&cur&&cur.places){
-    var p=cur.places.filter(function(x){return x.name===name;})[0];
-    if(p&&p.lat!=null&&p.lon!=null)ll=[p.lat,p.lon];
-  }
-  if(ll){
-    map.flyTo(ll,10,{animate:true,duration:1});
-    document.getElementById('atlas-map').scrollIntoView({behavior:'smooth',block:'start'});
-    setTimeout(function(){hilite(name);},500);
-  }
-};
-
-document.addEventListener('click',function(e){
-  var row=e.target.closest('.atl-rank-row,.atl-hs-card');
-  if(row){var n=row.getAttribute('data-n');if(n)window.fd(n);}
-});
-
-function hideLdr(){var ldr=document.getElementById('atl-ldr');if(ldr){ldr.classList.add('gone');ldr.style.display='none';}}
-
-var SRC_ICON={'DVLA':'🚗','LAND REG':'🏠','COMPANIES HOUSE':'🏢','ONS':'📊','UKRI':'🔬','BBC':'📰'};
-function renderAtlasSignals(signals){
-  var sec=document.getElementById('atl-signals-section');
-  var grid=document.getElementById('atl-sig-grid');
-  var title=document.getElementById('atl-sig-title');
-  if(!sec||!grid)return;
-  if(!signals||!signals.length){sec.style.display='none';return;}
-  sec.style.display='';
-  if(title)title.textContent='Market signals — '+document.getElementById('atl-q').value.trim();
-  grid.innerHTML=signals.map(function(s){
-    var icon=SRC_ICON[s.source]||'●';
-    var chg=s.changePercent!=null?'<span style="font-family:var(--mono);font-size:10px;font-weight:600;padding:2px 6px;'+(s.changePercent>=0?'color:#2F8A52;background:rgba(47,138,82,.1)':'color:#9b2d20;background:rgba(155,45,32,.1)')+'">'+( s.changePercent>=0?'▲':'▼')+' '+Math.abs(s.changePercent).toFixed(1)+'%</span>':'';
-    return'<div style="background:var(--surface);border:1px solid var(--border);padding:20px 22px;display:flex;flex-direction:column;gap:8px">'
-      +'<div style="display:flex;align-items:center;justify-content:space-between"><span style="font-family:var(--mono);font-size:9px;letter-spacing:.1em;text-transform:uppercase;color:var(--brand)">'+icon+' '+s.source+'</span>'+chg+'</div>'
-      +'<div style="font-family:var(--serif);font-size:17px;font-weight:500;color:var(--text);line-height:1.2">'+s.stat+'</div>'
-      +'<div style="font-size:12px;color:var(--muted);line-height:1.5">'+s.implication+'</div>'
-      +'<div style="font-family:var(--mono);font-size:9.5px;color:var(--muted)">'+s.geography+' · '+s.period+'</div>'
-      +'</div>';
-  }).join('');
-}
-
-function leadEsc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
-function fmtNum(n){return (n||0).toLocaleString('en-GB');}
-function renderLeads(data){
-  var sec=document.getElementById('atl-leads-section');
-  var grid=document.getElementById('atl-leads-grid');
-  var foot=document.getElementById('atl-leads-foot');
-  var title=document.getElementById('atl-leads-title');
-  var meta=document.getElementById('atl-leads-meta');
-  var note=document.getElementById('atl-leads-note');
-  var label=document.getElementById('atl-leads-label');
-  if(!sec||!grid)return;
-  var biz=(data&&data.businesses)||[];
-  if(!biz.length){sec.style.display='none';return;}
-  sec.style.display='';
-  var isComp=data.role==='competitors';
-  if(label)label.textContent=isComp?'Competitive landscape':'Potential buyers';
-  if(title)title.textContent=data.heading||(data.label||'Newly registered businesses');
-  if(meta)meta.textContent=(data.totalIsCounted
-    ? fmtNum(data.estimatedTotal)+' registered (Companies House count)'
-    : 'from a recent '+fmtNum(data.sampleSize)+'-business sample')+' · Companies House';
-  if(note)note.textContent=(data.note||'')+' Each card links to its Companies House record.';
-  grid.innerHTML=biz.map(function(b){
-    var when=b.incorporatedOn?('Registered '+b.incorporatedOn):'';
-    var loc=b.county?leadEsc(b.county):'';
-    return '<a href="'+leadEsc(b.chUrl)+'" target="_blank" rel="noopener" style="display:block;background:var(--surface);border:1px solid var(--border);padding:14px 16px;text-decoration:none;transition:border-color .15s" onmouseover="this.style.borderColor=&#39;var(--brand)&#39;" onmouseout="this.style.borderColor=&#39;var(--border)&#39;">'
-      +'<div style="font-family:var(--serif);font-size:15px;font-weight:500;color:var(--text);line-height:1.25;margin-bottom:5px">'+leadEsc(b.name)+'</div>'
-      +'<div style="display:flex;justify-content:space-between;gap:8px;font-family:var(--mono);font-size:9.5px;color:var(--muted);letter-spacing:.02em">'
-        +'<span>'+(loc||'UK')+'</span><span>'+leadEsc(when)+'</span></div>'
-      +(b.address?'<div style="font-size:11px;color:var(--muted);margin-top:6px;line-height:1.4">'+leadEsc(b.address)+'</div>':'')
-      +'</a>';
-  }).join('');
-  if(foot){
-    var totalLine=data.totalIsCounted
-      ? '<b>'+fmtNum(data.estimatedTotal)+'</b> registered in this category (Companies House count).'
-      : 'Showing the newest of a <b>'+fmtNum(data.sampleSize)+'</b>-business recent sample.';
-    var cta=isComp
-      ? {txt:'Size up this market &rarr;',line:totalLine+' Run a scan to see where you fit against this field.'}
-      : {txt:'Build my prospect plan &rarr;',line:totalLine+' Run a scan for a qualified shortlist and a 30-day outreach plan.'};
-    foot.innerHTML='<div style="background:var(--surface-2);border:1px solid var(--border);padding:16px 20px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap">'
-      +'<div style="font-size:13px;color:var(--text)">'+cta.line+'</div>'
-      +'<a href="/scan" style="background:var(--brand);color:#fff;font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.08em;padding:11px 20px;text-decoration:none;text-transform:uppercase;white-space:nowrap">'+cta.txt+'</a>'
-      +'</div>';
-  }
-}
-
-function doSearch(){
-  var q=document.getElementById('atl-q').value.trim();
-  if(!q){hideLdr();return;}
-  // One search in flight: bump the token and abort the previous round so a slow
-  // stale response can never render under a newer query.
-  seq++;var my=seq;
-  ctls.forEach(function(c){try{c.abort();}catch(e){}});
-  var c1=new AbortController(),c2=new AbortController(),c3=new AbortController();
-  ctls=[c1,c2,c3];
-  document.getElementById('atl-side-q').textContent=q;
-  document.getElementById('atl-section-title').textContent='Evidence map — '+q;
-  var ldr=document.getElementById('atl-ldr');
-  if(ldr){ldr.style.display='';ldr.classList.remove('gone');}
-  var guard=setTimeout(function(){if(my===seq)hideLdr();},15000);
-  fetch('/api/map/data?q='+encodeURIComponent(q)+'&mode='+encodeURIComponent(MODE),{signal:c1.signal})
-    .then(function(r){return r.json();})
-    .then(function(data){
-      if(my!==seq)return;
-      cur=data;
-      renderAll();
-      var rk=effRank(data);
-      if(rk){
-        var ps=sortedPlaces(data,rk).filter(function(p){return (mVal(p,rk)||0)>0;}).slice(0,10);
-        var bounds=ps.map(function(p){return (p.lat!=null&&p.lon!=null)?[p.lat,p.lon]:C[p.name];}).filter(Boolean);
-        if(bounds.length)map.flyToBounds(bounds,{padding:[40,40],maxZoom:8,animate:true,duration:1.2});
-      }
-    })
-    .catch(function(){})
-    .finally(function(){clearTimeout(guard);if(my===seq)hideLdr();});
-  // Market signals for this keyword
-  fetch('/api/signals/for-keyword?q='+encodeURIComponent(q),{signal:c2.signal})
-    .then(function(r){return r.json();})
-    .then(function(data){if(my===seq)renderAtlasSignals(data.signals||[]);})
-    .catch(function(){});
-  // Named businesses — prospects or competitors depending on interpretation
-  fetch('/api/leads?q='+encodeURIComponent(q)+'&limit=12&mode='+encodeURIComponent(MODE),{signal:c3.signal})
-    .then(function(r){return r.json();})
-    .then(function(data){if(my===seq)renderLeads(data);})
-    .catch(function(){});
-}
-
-document.querySelectorAll('.atl-layer').forEach(function(btn){
-  btn.addEventListener('click',function(){
-    var l=btn.dataset.layer;
-    lyr[l]=!lyr[l];
-    btn.classList.toggle('on',lyr[l]);
-    renderAll();
-  });
-});
-document.querySelectorAll('.atl-mode').forEach(function(btn){
-  btn.addEventListener('click',function(){
-    MODE=btn.dataset.mode||'buyers';
-    document.querySelectorAll('.atl-mode').forEach(function(b){
-      var on=b===btn;
-      b.classList.toggle('on',on);
-      b.setAttribute('aria-selected',on?'true':'false');
-    });
-    if(document.getElementById('atl-q').value.trim())doSearch();
-  });
-});
-document.getElementById('atl-go').addEventListener('click',doSearch);
-document.getElementById('atl-q').addEventListener('keydown',function(e){if(e.key==='Enter')doSearch();});
-document.querySelectorAll('.atl-pill').forEach(function(p){
-  p.addEventListener('click',function(){
-    document.getElementById('atl-q').value=p.dataset.q;
-    doSearch();
-  });
-});
-
-var initQ=document.getElementById('atl-q').value.trim();
-if(initQ)doSearch();else hideLdr();
-})();
-</script>
-</body>
-</html>`;
+  return atlasWorkbench(defaultQuery,pageShellCss(),pageShellHeader(null,authCtx),pageShellFoot(),DISTRICT_CENTROIDS);
 }
 
 // ── Legacy map page (kept to handle remaining references) ─────────────────────

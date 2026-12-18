@@ -9,6 +9,8 @@ import {
   freshness,
   splitNoticesByLifecycle,
   sumAwardedValue,
+  awardAmount,
+  deduplicateNotices,
   assembleAtlas,
   type AtlasLayer,
 } from "./engine.js";
@@ -147,32 +149,32 @@ describe("splitNoticesByLifecycle", () => {
     );
     expect(open).toHaveLength(1);
   });
-  it("awarded notices (by status, date, or value) are historical", () => {
+  it("award status or corroborated date is historical, an isolated amount is insufficient", () => {
     const { awarded, open } = splitNoticesByLifecycle([
       { title: "a", status: "Awarded" },
-      { title: "b", status: "", awardedDate: "2026-05-02" },
+      { title: "b", status: "", awardedDate: "2026-05-02", awardedSupplier: "A ltd" },
       { title: "c", status: "", awardedValue: 90_000 },
     ], now);
-    expect(awarded).toHaveLength(3);
+    expect(awarded).toHaveLength(2);
     expect(open).toHaveLength(0);
   });
   it("cancelled/withdrawn are closed", () => {
     const { closed } = splitNoticesByLifecycle([{ title: "x", status: "Cancelled" }], now);
     expect(closed).toHaveLength(1);
   });
-  it("open status with no deadline counts as open", () => {
+  it("open status with no deadline goes to review", () => {
     const { open } = splitNoticesByLifecycle([{ title: "y", status: "Open", deadlineDate: null }], now);
-    expect(open).toHaveLength(1);
+    expect(open).toHaveLength(0);
   });
 });
 
 describe("sumAwardedValue", () => {
-  it("sums only awarded values and caps bad source rows at £2bn", () => {
+  it("sums only confirmed awarded values without inventing capped amounts", () => {
     expect(sumAwardedValue([
-      { awardedValue: 100_000 },
-      { awardedValue: 18_000_000_000 }, // bad data row
+      { status:"Awarded", awardedValue: 100_000 },
+      { status:"Awarded", awardedValue: 18_000_000_000 }, // bad data row
       { valueHigh: 500_000 },           // advertised estimate — ignored
-    ])).toBe(100_000 + 2_000_000_000);
+    ])).toBe(100_000);
   });
 });
 
@@ -214,13 +216,14 @@ describe("assembleAtlas", () => {
     expect(a.places[0].name).toBe("Birmingham");
   });
 
-  it("place grade is the best grade among observed layers", () => {
+  it("place grade applies to ranked layer only", () => {
     const a = assembleAtlas(interpretQuery("cleaning services", "buyers"), [
       layer("procurement_open", "A", [pt("Birmingham", 4)]),
       layer("demand", "D", [pt("Birmingham", 900), pt("Kent", 100)]),
     ]);
     expect(a.places.find(p => p.name === "Birmingham")!.grade).toBe("A");
-    expect(a.places.find(p => p.name === "Kent")!.grade).toBe("D");
+    expect(a.places.find(p => p.name === "Kent")!.grade).toBe("E");
+    expect(a.places.find(p => p.name === "Kent")!.metrics.demand?.grade).toBe("D");
   });
 
   it("zero-status points do not earn a grade and rank below observed", () => {
@@ -253,5 +256,103 @@ describe("assembleAtlas", () => {
       layer("demand", "C", [pt("Kent", 10)]),
     ]);
     expect(a.rankedBy).toBe("demand");
+  });
+});
+
+describe("procurement certainty and revisions", () => {
+  const now = new Date("2026-12-18T12:00:00Z");
+  const open = {status:"Open", deadlineDate:"2026-12-19", id:"1"};
+  const award = {status:"Awarded", awardedValue:50_000, id:"2"};
+  it("rejects drafts, missing status and unsupported assumptions", () => {
+    const result = splitNoticesByLifecycle([
+      {}, {status:"Draft"}, {status:"Published"}, {deadlineDate:open.deadlineDate},
+      {status:"Open", type:"EarlyEngagement", deadlineDate:open.deadlineDate},
+      {awardedValue:1200}, {status:"Open", deadlineDate:open.deadlineDate, awardedValue:100},
+    ],now);
+    expect(result.unknown).toHaveLength(7);
+    expect(result.open).toHaveLength(0);
+    expect(result.awarded).toHaveLength(0);
+  });
+  it("rejects impossible dates, blank deadlines and premature records", () => {
+    for (const deadlineDate of ["", "invalid", "2027-02-29", "2027-04-31", "2027-01-01T42:57:00Z"]) {
+      expect(splitNoticesByLifecycle([{...open, deadlineDate}],now).unknown).toHaveLength(1);
+    }
+    expect(splitNoticesByLifecycle([{...open, publishedDate:"2026-12-19"}],now).unknown).toHaveLength(1);
+  });
+  it("honours offset and exact deadline cutoffs", () => {
+    expect(splitNoticesByLifecycle([{...open,deadlineDate:"2026-12-18T13:00:00+01:00"}],now).closed).toHaveLength(1);
+    expect(splitNoticesByLifecycle([{...open,deadlineDate:"2026-12-18T13:00:01+01:00"}],now).open).toHaveLength(1);
+  });
+  it("negative statuses override positive metadata", () => {
+    for (const status of ["Cancelled","Withdrawn","Not awarded","Unsuccessful","Expired","No award"]) {
+      const result = splitNoticesByLifecycle([{...award,status}],now);
+      expect(result.closed).toHaveLength(1);
+      expect(awardAmount({...award,status},now)).toBeNull();
+    }
+  });
+  it("newer amendments supersede open lots regardless of result order", () => {
+    const original = {...open,processId:"ocds-test-1",lotId:"L1",publishedDate:"2026-10-10"};
+    const replacement = {...original,id:"2",source:"second",status:"Withdrawn",publishedDate:"2026-11-01"};
+    const result = splitNoticesByLifecycle([replacement, original, {...original,lotId:"L2"}],now);
+    expect(result.closed).toHaveLength(1);
+    expect(result.superseded).toHaveLength(1);
+    expect(result.open).toHaveLength(1);
+    expect(result.open[0].lotId).toBe("L2");
+  });
+  it("conservative ties and distinct source IDs", () => {
+    expect(splitNoticesByLifecycle([open,{...open,status:"Cancelled"}],now).closed).toHaveLength(1);
+    expect(deduplicateNotices([open,{...open,source:"other"}],now)).toHaveLength(2);
+    expect(deduplicateNotices([open,open],now)).toHaveLength(1);
+  });
+  it("deduplicates amounts and withholds framework, invalid and non-GBP values", () => {
+    expect(sumAwardedValue([award,award],now)).toBe(50_000);
+    for (const awardedValue of [Infinity,NaN,-5,0,2_000_000_000,18_000_000_000]) {
+      expect(awardAmount({...award,awardedValue},now)).toBeNull();
+    }
+    expect(awardAmount({...award,currency:"EUR"},now)).toBeNull();
+    expect(awardAmount({...award,title:"Photography Framework"},now)).toBeNull();
+    expect(awardAmount({...award,description:"dynamic purchasing system"},now)).toBeNull();
+  });
+});
+
+describe("ranking integrity", () => {
+  it("rejects stale, failed, cached and empty sources as current evidence", () => {
+    for (const state of ["stale","cached","failed","empty"] as const) {
+      const a = assembleAtlas(interpretQuery("photography"),[
+        layer("procurement_open","A",[pt("York",4)],state),layer("demand","D",[pt("York",1)])
+      ]);
+      expect(a.rankedBy).toBe("demand");
+      expect(a.places[0].grade).toBe("D");
+      expect(a.places[0].metrics.procurement_open).toBeUndefined();
+    }
+  });
+  it("does not upgrade contextual signals because of unrelated contracts", () => {
+    const a = assembleAtlas(interpretQuery("roofing","demand"),[
+      layer("procurement_open","A",[pt("York",4)]),layer("demand","D",[pt("York",1)])
+    ]);
+    expect(a.places[0].grade).toBe("D");
+    expect(a.places[0].metrics.procurement_open?.grade).toBe("A");
+  });
+  it("does not imply explicit future procurement from a keyword in a planning record", () => {
+    expect(assembleAtlas(interpretQuery("roofing"),[layer("planning","B",[pt("York",4)])]).places[0].grade).toBe("D");
+  });
+  it("separates identical names with distinct centroids", () => {
+    const a = assembleAtlas(interpretQuery("roofing"),[
+      layer("procurement_open","A",[pt("York",4)]),layer("demand","D",[{...pt("York",1),lat:53}])
+    ]);
+    expect(a.places).toHaveLength(2);
+  });
+  it("retains non-leading places for filtering", () => {
+    const a = assembleAtlas(interpretQuery("roofing"),[
+      layer("demand","D",Array.from({length:160},(_,i) => pt("Area "+i, i)))
+    ]);
+    expect(a.places).toHaveLength(160);
+  });
+  it("never promotes invalid magnitudes or future snapshots", () => {
+    for (const value of [NaN,Infinity,-1]) {
+      expect(pickMagnitude(value,null,false).value).toBeNull();
+      expect(pickMagnitude(20,value,true).status).toBe("unknown");
+    }
+    expect(freshness("2027-01-01",new Date("2026-12-18"))).toBe("unknown");
   });
 });
